@@ -41,21 +41,43 @@
   the installer again with -Replace, or regenerate the key in Settings > Agents. -Replace makes this
   installation take over from the one that is connected, once (MIGRATRIX_AGENT_REPLACE in .env).
 
-  Exit codes: 0 done; 1 an error (the message says which); 3 the files are prepared but Docker is not installed
-  or not running, so nothing was pulled or started (with -Upgrade: .env names the new versions and the containers
-  still run the old ones); 4 a port the agent publishes is already in use on this machine (nothing was written).
+  SQL engines: the SQL analyser (mtx-sql-analyser) always runs. Nothing is chosen at install:
+  the parser of an engine the analyser does not read itself (Oracle, PostgreSQL, BigQuery, ...) is a signed engine
+  package that the agent downloads when the engine is picked in a connection form, into the volume
+  mtx-engine-packages (ENGINE-DELIVERY-DESIGN). The agent reaches the registry through the proxy above, if any.
+
+  Exit codes: 0 done (with -Upgrade also: nothing to upgrade, or the upgrade was refused or postponed - the reason
+  is printed and nothing changed); 1 an error (the message says which); 3 the files are prepared but Docker is not
+  installed or not running, so nothing was pulled or started (with -Upgrade: nothing changed); 4 a port the agent
+  publishes is already in use on this machine (nothing was written); 5 -Upgrade: the new version failed its start
+  checks and the previous one runs again (rolled back); 6 -Upgrade: the rollback failed too.
+
+  Agent upgrade by drain in place (PD-9a design 4.2-4.5, decisions O-U1..O-U12), as migratrix-install.sh: -Upgrade
+  pulls the new images with the new tags in a temporary env file (.env is not touched), hands the new agent
+  image's engines lock to the running agent (prefetch), asks the agent to begin (the orchestrator grants it),
+  waits while it finishes its work (drain), then swaps: the previous tags stay in .env as <KEY>_PREVIOUS, the new
+  ones are written and the containers recreated. The new agent must answer "active" within 5 minutes (15 when the
+  orchestrator cannot be reached), or the previous versions are put back. A database change is never cut by the
+  installer: at the drain limit a manual upgrade waits for the person's choice in the Platform.
+
+  -UpgradeSchedule on|off installs or removes a Scheduled Task ("Migratrix agent upgrade") that runs
+  -Upgrade -Unattended every minute: it starts an upgrade when someone pressed Upgrade in Settings > Agents, and
+  every 15 minutes fetches the released set (checked against SHA256SUMS). Whether the agent upgrades on its own is
+  the customer's choice in Settings > Agents > Updates: manual by default. Its output goes to logs\upgrade.log.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File migratrix-install.ps1
   powershell -ExecutionPolicy Bypass -File migratrix-install.ps1 -Mode custom -HostName agent.acme.com
   powershell -ExecutionPolicy Bypass -File migratrix-install.ps1 -Upgrade
+  powershell -ExecutionPolicy Bypass -File migratrix-install.ps1 -UpgradeSchedule on
 #>
 # The options (read at the end of this file, before the install starts; see Read-InstallerOptions):
 #   -Mode <localhost|managed|custom|ip>
 #   -HostName <name>
 #   -ApiKey <key>            the agent key from Settings > Agents. Left out: MIGRATRIX_API_KEY, or a hidden prompt.
 #   -OrchestratorUrl <url>   the orchestrator the agent connects to (default: Migratrix SaaS)
-#   -GithubToken <token>     registry read token, when Migratrix gave you one; without it: anonymous pulls
+#   -GithubToken <token>     override: a registry read token to pull with instead of the login the installer gets
+#                            from Migratrix with the agent key (also MIGRATRIX_GITHUB_TOKEN). Never stored.
 #   -GithubUser <user>       default migratrix-bot
 #   -NoPull                  do not pull the images now
 #   -NoFirewall              do not add the Windows Firewall rule for the HTTPS port (modes managed / custom / ip)
@@ -66,11 +88,13 @@
 #   -CaFile <pem|none>       the CA of a proxy that inspects TLS. Left out: MIGRATRIX_EXTRA_CA_FILE.
 #   -HttpsPort <port>  -AgentPort <port>   the host ports (HTTPS_PORT, 443 by default; AGENT_PORT, 4002)
 #   -Replace                 take over, once, from another installation that is connected with the same key
+#   -Unattended              with -Upgrade: the Scheduled Task's run (no questions)
+#   -UpgradeSchedule on|off  the Scheduled Task of the Upgrade button and the update window; on its own
 # Internal (the elevated run): -SecretsFile, -LogFile, -InstallUser.
 $script:InstallerTokens = $args
 # Set from the tokens by Read-Options, below; the names the rest of the script uses.
 $Mode = ""; $HostName = ""; $ApiKey = ""; $OrchestratorUrl = ""; $GithubToken = ""; $GithubUser = "migratrix-bot"
-$NoPull = $false; $NoFirewall = $false; $Upgrade = $false; $Replace = $false
+$NoPull = $false; $NoFirewall = $false; $Upgrade = $false; $Replace = $false; $Unattended = $false; $UpgradeSchedule = ""
 $Proxy = ""; $NoProxy = ""; $CaFile = ""; $HttpsPort = 0; $AgentPort = 0
 $SecretsFile = ""; $LogFile = ""; $InstallUser = ""
 
@@ -128,11 +152,17 @@ function ConvertTo-Port([string]$Option, [string]$Value) {
 }
 
 function Read-Options {
-    $valueNames  = @('Mode', 'HostName', 'ApiKey', 'OrchestratorUrl', 'GithubToken', 'GithubUser', 'Proxy', 'NoProxy', 'CaFile', 'HttpsPort', 'AgentPort')
-    $switchNames = @('NoPull', 'NoFirewall', 'Upgrade', 'Replace')
+    # The reader images are gone: engine parsers are packages the agent downloads on demand (lane PD-7).
+    foreach ($token in @($script:InstallerTokens)) {
+        if ("$token" -match '^-(Readers|AddReader)(:.*)?$') {
+            throw "-$($Matches[1]) is no longer an option: the SQL readers are engine packages now, downloaded by the agent when an engine is picked in a connection form. Nothing was installed."
+        }
+    }
+    $valueNames  = @('Mode', 'HostName', 'ApiKey', 'OrchestratorUrl', 'GithubToken', 'GithubUser', 'Proxy', 'NoProxy', 'CaFile', 'HttpsPort', 'AgentPort', 'UpgradeSchedule')
+    $switchNames = @('NoPull', 'NoFirewall', 'Upgrade', 'Replace', 'Unattended')
     $internal    = @('SecretsFile', 'LogFile', 'InstallUser')
     $read = Read-InstallerOptions $script:InstallerTokens ($valueNames + $internal) $switchNames ($valueNames + $switchNames)
-    foreach ($name in @('Mode', 'HostName', 'ApiKey', 'OrchestratorUrl', 'GithubToken', 'Proxy', 'NoProxy', 'CaFile', 'SecretsFile', 'LogFile', 'InstallUser') + $switchNames) {
+    foreach ($name in @('Mode', 'HostName', 'ApiKey', 'OrchestratorUrl', 'GithubToken', 'Proxy', 'NoProxy', 'CaFile', 'UpgradeSchedule', 'SecretsFile', 'LogFile', 'InstallUser') + $switchNames) {
         Set-Variable -Scope Script -Name $name -Value $read[$name]
     }
     if ($read.GithubUser) { $script:GithubUser = $read.GithubUser }
@@ -142,6 +172,14 @@ function Read-Options {
     if ($Mode -and @('localhost', 'managed', 'custom', 'ip') -notcontains $Mode) {
         throw "-Mode '$Mode' is not a mode. Use localhost, managed, custom or ip. Nothing was installed."
     }
+    if ($UpgradeSchedule -and @('on', 'off') -notcontains $UpgradeSchedule) {
+        throw "-UpgradeSchedule takes on or off. Nothing was changed."
+    }
+    if ($UpgradeSchedule -and ($read.Given.Count -gt 1)) {
+        throw "-UpgradeSchedule is used on its own (it changes nothing else of the install). Nothing was changed."
+    }
+    if ($Unattended -and -not $Upgrade) { throw "-Unattended goes with -Upgrade. Nothing was installed." }
+    if ($Unattended -and $NoPull) { throw "-Unattended pulls the images; leave out -NoPull. Nothing was installed." }
 }
 
 $ErrorActionPreference = 'Stop'
@@ -198,7 +236,7 @@ function Get-PortHolder([int]$Port, [bool]$DockerUp) {
     return ""
 }
 
-# The folder of ANOTHER installation that a running migratrix-traefik belongs to, read from the container's labels
+# The folder of ANOTHER installation that a running mtx-traefik belongs to, read from the container's labels
 # (key=value, comma separated, as "docker ps --format {{.Labels}}" prints them); empty when the container is this
 # folder's, or does not say. Folders are compared as Windows compares them: full path, any letter case.
 function Get-OtherInstallDir([string]$Labels, [string]$RepoRoot) {
@@ -241,14 +279,375 @@ function Get-FileValue([string]$Path, [string]$Key) {
     return ([string]$line -replace "^$Key=", '').Trim()
 }
 
+# A key of a KEY=value file set to a value / removed (Set-EnvVar / Remove-EnvVar below are .env's, inside the install).
+function Set-FileValue([string]$Path, [string]$Key, [string]$Value) {
+    $lines = @(Read-Lines $Path | Where-Object { $_ -notmatch "^$Key=" })
+    $lines += "$Key=$Value"
+    Write-Lines $Path $lines
+}
+function Remove-FileValue([string]$Path, [string]$Key) {
+    if (-not (Test-Path $Path)) { return }
+    Write-Lines $Path @(Read-Lines $Path | Where-Object { $_ -notmatch "^$Key=" })
+}
+
+# --- agent upgrade by drain in place (PD-9a design 4.2-4.5, PD-9b lane U-3) ---------------------------------------
+# The running agent answers 'upgrade begin|status|health' and 'engines prefetch' (lane U-2) through its own binary in
+# its container. Its control file exists only while an agent that has these verbs runs: it is checked before every
+# verb, because an agent image without them would take the verb for its arguments and start a second agent process.
+$script:AgentContainer   = 'mtx-agent'
+$script:AgentCli         = '/app/agent/migratrix-agent'
+$script:AgentControlFile = '/data/migratrix/upgrade-control.json'
+$script:AgentLockInImage = '/app/agent/engines.lock.json'
+$script:UpgradeTaskName  = 'Migratrix agent upgrade'
+# How often the unattended run looks for a new release (design 4.4); the Upgrade button is seen within a minute.
+$script:ReleaseCheckSeconds = 900
+$script:ImageRepos = @{
+    AGENT_TAG = 'mtx-agent'; RISK_TAG = 'mtx-risk-assessment'; SQL_ANALYSER_TAG = 'mtx-sql-analyser'
+    JAVA_ANALYZER_TAG = 'mtx-java-analyzer'; PYTHON_ANALYZER_TAG = 'mtx-python-analyzer'
+}
+$script:UpgradeLockDir = ""
+$script:UpgradeEnvFile = ""
+
+function Test-AgentHasVerbs {
+    cmd /c "docker exec $script:AgentContainer test -f $script:AgentControlFile >nul 2>&1"
+    return ($LASTEXITCODE -eq 0)
+}
+
+# The agent's answer to a verb: Exit (0/1 as the verb answers, 2 when no agent answers) and its Lines.
+function Invoke-AgentVerb([string]$Arguments) {
+    if (-not (Test-AgentHasVerbs)) { return @{ Exit = 2; Lines = @('unreachable') } }
+    $lines = @(cmd /c "docker exec $script:AgentContainer $script:AgentCli $Arguments 2>&1")
+    return @{ Exit = $LASTEXITCODE; Lines = @($lines | ForEach-Object { "$_".TrimEnd() }) }
+}
+
+# The first line of 'upgrade status': idle, requested, draining, at-drain-limit, ready-to-swap, aborted, refused,
+# or unreachable.
+function Get-AgentUpgradeState {
+    $answer = Invoke-AgentVerb 'upgrade status'
+    if ($answer.Exit -eq 2 -or $answer.Lines.Count -eq 0) { return 'unreachable' }
+    return ([string]$answer.Lines[0]).Trim()
+}
+
+# One upgrade at a time on this machine (the Scheduled Task and a person's -Upgrade). The refreshed installer that
+# the unattended run starts shares its parent's lock.
+function Enter-UpgradeLock([string]$RepoRoot) {
+    $dir = Join-Path $RepoRoot '.upgrade.lock'
+    $pidFile = Join-Path $dir 'pid'
+    try {
+        New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null
+    } catch {
+        $holder = "$(Get-Content $pidFile -ErrorAction SilentlyContinue | Select-Object -First 1)".Trim()
+        if ($holder -and $holder -eq "$env:MIGRATRIX_UPGRADE_LOCK_PID") { return $true }
+        $alive = $false
+        if ($holder -match '^\d+$') { $alive = [bool](Get-Process -Id ([int]$holder) -ErrorAction SilentlyContinue) }
+        if ($alive) { return $false }
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dir
+        try { New-Item -ItemType Directory -Path $dir -ErrorAction Stop | Out-Null } catch { return $false }
+    }
+    Set-Content -Path $pidFile -Value "$PID"
+    $script:UpgradeLockDir = $dir
+    return $true
+}
+
+# --- the registry login of an image pull (as migratrix-install.sh "registry login and pull") ---------------------------
+$script:RegistryCredentialRoute = '/api/agent-install/registry-credential'
+$script:PullConfigDir = ""
+
+# Asks the orchestrator for the registry login with the agent API key: @{ Status (the HTTP status, 0 when it was not
+# reached); Body }. The key is in the request body, never on a command line; neither it nor the answer is printed.
+function Request-RegistryCredential([string]$Url, [string]$Json, [string]$Proxy) {
+    # Windows PowerShell 5.1 may offer TLS 1.0/1.1 only: TLS 1.2 is added to what is there, nothing is removed.
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    } catch { }
+    $webArgs = @{ Uri = $Url; UseBasicParsing = $true; Method = 'Post'; ContentType = 'application/json'; Body = $Json; TimeoutSec = 30 }
+    if ($Proxy) {
+        # A proxy URL with a user and a password: the credentials go in -ProxyCredential, not in the URL.
+        if ($Proxy -match '^(?<scheme>[a-z]+://)(?<user>[^:@/]*)(:(?<pass>[^@/]*))?@(?<rest>.*)$') {
+            $webArgs['Proxy'] = $Matches.scheme + $Matches.rest
+            $secure = New-Object System.Security.SecureString
+            foreach ($c in ([Uri]::UnescapeDataString([string]$Matches.pass)).ToCharArray()) { $secure.AppendChar($c) }
+            $webArgs['ProxyCredential'] = New-Object System.Management.Automation.PSCredential ([Uri]::UnescapeDataString($Matches.user)), $secure
+        } else {
+            $webArgs['Proxy'] = $Proxy
+        }
+    }
+    try {
+        $response = Invoke-WebRequest @webArgs
+        return @{ Status = [int]$response.StatusCode; Body = [string]$response.Content }
+    } catch {
+        # A refusal: the status from the response, the body from ErrorDetails (read so on 5.1 and on 7).
+        $status = 0
+        if ($_.Exception.Response) { try { $status = [int]$_.Exception.Response.StatusCode } catch { $status = 0 } }
+        $body = if ($_.ErrorDetails -and $_.ErrorDetails.Message) { [string]$_.ErrorDetails.Message } else { "" }
+        return @{ Status = $status; Body = $body }
+    }
+}
+
+# The throw-away Docker config with that one login in it, readable by the installing user, Administrators and SYSTEM
+# only. Its folder is returned, and removed by Remove-PullConfig (and at the end of the run).
+function New-PullConfig([string]$Registry, [string]$User, [string]$Password, [string]$InstallUser) {
+    $dir = Join-Path $env:TEMP ("migratrix-pull-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    $script:PullConfigDir = $dir
+    $auth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("${User}:$Password"))
+    $file = Join-Path $dir 'config.json'
+    [IO.File]::WriteAllText($file, ('{"auths":{"' + $Registry + '":{"auth":"' + $auth + '"}}}'), $script:Utf8NoBom)
+    $auth = $null
+    Protect-File $file $InstallUser
+    Protect-File $dir $InstallUser
+    return $dir
+}
+
+function Remove-PullConfig {
+    if ($script:PullConfigDir) { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $script:PullConfigDir }
+    $script:PullConfigDir = ""
+}
+
+# Each private image with core 'docker --config <throw-away> pull' (the compose plugin is not looked for in a
+# temporary config folder), on the Docker endpoint of the current context: a temporary config has no contexts, so
+# the endpoint is resolved first and given as DOCKER_HOST, and DOCKER_HOST is put back afterwards.
+function Invoke-PrivateImagePull([string]$ConfigDir, [string]$Prefix, [string]$TagsFile) {
+    $savedHost = $env:DOCKER_HOST
+    $endpoint = $savedHost
+    if (-not $endpoint) {
+        # Through cmd, as elsewhere here: a redirected stderr line of docker would end the run under 'Stop'.
+        $endpoint = "$(cmd /c 'docker context inspect --format "{{.Endpoints.docker.Host}}" 2>nul' | Select-Object -First 1)".Trim()
+    }
+    try {
+        if ($endpoint) { $env:DOCKER_HOST = $endpoint }
+        foreach ($key in @('AGENT_TAG', 'RISK_TAG', 'SQL_ANALYSER_TAG', 'JAVA_ANALYZER_TAG', 'PYTHON_ANALYZER_TAG')) {
+            $image = "$Prefix$($script:ImageRepos[$key]):" + (Get-FileValue $TagsFile $key)
+            Write-Host "Pulling $image"
+            # Out-Host: docker's progress is shown, not returned as this function's result.
+            & docker --config $ConfigDir pull $image | Out-Host
+            if ($LASTEXITCODE -ne 0) { return $false }
+        }
+        return $true
+    } finally {
+        $env:DOCKER_HOST = $savedHost
+    }
+}
+
+# The released files, downloaded into a temporary folder, checked against SHA256SUMS, then moved in. The compose file
+# of the running install is kept for a rollback.
+function Update-ReleaseFiles([string]$RepoRoot, [string]$Base, [string]$Proxy) {
+    $webArgs = @{}
+    if ($Proxy -and $Proxy -notmatch '://[^/]*@') { $webArgs['Proxy'] = $Proxy }
+    $files = [ordered]@{ 'docker-compose.yml' = 'docker-compose.yml'; '.env.example' = '.env.example'
+                         'versions.env' = 'versions.env'; 'migratrix-install.ps1' = 'scripts\migratrix-install.ps1' }
+    $stage = Join-Path $env:TEMP ("migratrix-release-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    try {
+        try {
+            Invoke-WebRequest -UseBasicParsing "$Base/SHA256SUMS" -OutFile (Join-Path $stage 'SHA256SUMS') @webArgs
+        } catch { throw "Could not download $Base/SHA256SUMS; nothing was changed." }
+        $sums = @{}
+        Get-Content (Join-Path $stage 'SHA256SUMS') | ForEach-Object {
+            $parts = $_ -split '\s+', 2
+            if ($parts.Count -eq 2) { $sums[$parts[1].TrimStart('*').Trim()] = $parts[0].ToLowerInvariant() }
+        }
+        foreach ($name in $files.Keys) {
+            $dest = Join-Path $stage $name
+            try { Invoke-WebRequest -UseBasicParsing "$Base/$name" -OutFile $dest @webArgs }
+            catch { throw "Could not download $Base/$name; nothing was changed." }
+            $got = (Get-FileHash -Algorithm SHA256 -Path $dest).Hash.ToLowerInvariant()
+            if (-not $sums.ContainsKey($name) -or $sums[$name] -ne $got) {
+                throw "$name does not match its published checksum (download damaged or changed); nothing was changed."
+            }
+        }
+        $running = Join-Path $RepoRoot 'docker-compose.yml'
+        $previous = Join-Path $RepoRoot 'docker-compose.previous.yml'
+        if ((Test-Path $running) -and -not (Test-Path $previous) -and
+            (Get-FileHash $running).Hash -ne (Get-FileHash (Join-Path $stage 'docker-compose.yml')).Hash) {
+            Copy-Item -Force $running $previous
+        }
+        foreach ($name in $files.Keys) {
+            Move-Item -Force -Path (Join-Path $stage $name) -Destination (Join-Path $RepoRoot $files[$name])
+        }
+    } finally {
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stage
+    }
+}
+
+# -UpgradeSchedule on|off: a Scheduled Task of this user, every minute. S4U: it runs without a window and whether
+# or not the user is logged on, with no password stored (Docker Desktop must be running for it to do anything).
+function Set-UpgradeSchedule([string]$RepoRoot, [string]$EnvFile, [string]$State) {
+    $installer = Join-Path $RepoRoot 'scripts\migratrix-install.ps1'
+    $logDir = Join-Path $RepoRoot 'logs'
+    $log = Join-Path $logDir 'upgrade.log'
+    Unregister-ScheduledTask -TaskName $script:UpgradeTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    if ($State -eq 'on') {
+        New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+        $run = "powershell -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$installer`" -Upgrade -Unattended >> `"$log`" 2>&1"
+        $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/c $run" -WorkingDirectory $RepoRoot
+        $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) `
+            -RepetitionDuration (New-TimeSpan -Days 3650)
+        # IgnoreNew: a run that is still going (a drain) is not started twice. No time limit: a drain may wait long.
+        $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
+            -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+        $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) `
+            -LogonType S4U -RunLevel Limited
+        Register-ScheduledTask -TaskName $script:UpgradeTaskName -Action $action -Trigger $trigger -Settings $settings `
+            -Principal $principal -Description 'Migratrix agent upgrade runner (migratrix-install.ps1 -Upgrade -Unattended)' | Out-Null
+        # The release address of this install, for the task (which has no environment of its own).
+        $base = if ($env:MIGRATRIX_BASE_URL) { $env:MIGRATRIX_BASE_URL } else { 'https://get.migratrix.com' }
+        Set-FileValue $EnvFile 'MIGRATRIX_RELEASE_URL' $base.TrimEnd('/')
+        Write-Host "Upgrade runner on: Scheduled Task '$script:UpgradeTaskName', every minute." -ForegroundColor Green
+        Write-Host "   It looks every minute whether someone pressed Upgrade in Settings > Agents, and every 15 minutes whether a"
+        Write-Host "   new release is out (then it pulls it ahead, so an upgrade takes seconds). Whether it upgrades on its own is"
+        Write-Host "   your choice in Settings > Agents > Updates: manual by default; automatic only in the window you set there."
+        Write-Host "   Its log: $log.   Off again: -UpgradeSchedule off"
+    } else {
+        Write-Host "Upgrade runner off: the Scheduled Task '$script:UpgradeTaskName' is removed." -ForegroundColor Green
+    }
+    Set-FileValue $EnvFile 'MIGRATRIX_UPGRADE_SCHEDULE' $State
+}
+
+function Test-PreviousTags([string]$EnvFile) {
+    foreach ($key in $script:ImageRepos.Keys) { if (Get-FileValue $EnvFile "${key}_PREVIOUS") { return $true } }
+    return $false
+}
+
+# Every container on the versions .env names; Traefik and the Risk Assessment API restart plainly in the same step
+# (O-U12). False when docker compose failed.
+function Invoke-ComposeUp([string]$RepoRoot) {
+    Push-Location $RepoRoot
+    try { cmd /c "docker compose up -d --remove-orphans 2>&1" | ForEach-Object { Write-Host "   $_" } } finally { Pop-Location }
+    return ($LASTEXITCODE -eq 0)
+}
+
+# Step 6: true once the agent answers 'active' (crash recovery ran, engines synced, analyser contract, registered).
+# 5 minutes; 15 when only the orchestrator is missing (O-U7), and it says so. -Previous (a rollback): a previous
+# version from before the drain has no health verb, so its container running for 2 minutes is taken as started.
+function Wait-AgentHealthy([string]$Version, [switch]$Previous) {
+    $limit = 300; $waited = 0; $said = $false
+    $script:HealthFailing = "no answer"
+    while ($waited -lt $limit) {
+        $answer = Invoke-AgentVerb 'upgrade health'
+        if ($answer.Exit -eq 0) {
+            $active = ("$($answer.Lines[0])" -replace '^active ', '').Trim().TrimStart('v')
+            if ($active -eq $Version -or $active.StartsWith("$Version.") -or $active.StartsWith("$Version-") -or $active.StartsWith("$Version+")) { return $true }
+            if ($Version -notmatch '^[0-9a-f]{40}$') {
+                Write-Warning "The agent reports version '$active' and its image tag is $Version; taken as started."
+            }
+            return $true
+        }
+        if ($answer.Exit -eq 2) {
+            $script:HealthFailing = "the agent is not up yet"
+            if ($Previous -and $waited -ge 120) {
+                $running = "$(cmd /c "docker inspect -f {{.State.Running}} $script:AgentContainer 2>nul")".Trim()
+                if ($running -eq 'true') {
+                    Write-Host "   The previous agent runs (a version without the health check: taken as started)."
+                    return $true
+                }
+            }
+        } else {
+            $failing = @($answer.Lines | Where-Object { $_ -match '^- ' } | ForEach-Object { $_.Substring(2) })
+            $script:HealthFailing = $failing -join '; '
+            $others = @($failing | Where-Object { $_ -notmatch '^registered:' })
+            if (-not $said -and $failing.Count -gt 0 -and $others.Count -eq 0) {
+                $said = $true; $limit = 900
+                Write-Host "   The new agent is up but has not reached the orchestrator yet: waiting up to 15 minutes before rolling back."
+            }
+        }
+        Start-Sleep -Seconds 5
+        $waited += 5
+    }
+    return $false
+}
+
+# Step 7: the previous tags leave .env, their images leave the machine.
+function Complete-Upgrade([string]$RepoRoot, [string]$EnvFile, [string]$RegistryPrefix) {
+    foreach ($key in $script:ImageRepos.Keys) {
+        $prev = Get-FileValue $EnvFile "${key}_PREVIOUS"
+        if (-not $prev) { continue }
+        Remove-FileValue $EnvFile "${key}_PREVIOUS"
+        if ($prev -ne (Get-FileValue $EnvFile $key)) {
+            cmd /c "docker image rm ${RegistryPrefix}$($script:ImageRepos[$key]):$prev >nul 2>&1"
+        }
+    }
+    Remove-FileValue $EnvFile 'MIGRATRIX_UPGRADE_FAILED'
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $RepoRoot 'docker-compose.previous.yml')
+}
+
+# Design 4.3: the previous versions back (their images are still here), then their health. Ends the run: exit 5
+# when the previous version runs again, 6 when the rollback failed too.
+function Invoke-Rollback([string]$RepoRoot, [string]$EnvFile, [string]$Target, [string]$Why) {
+    Write-Host ""
+    Write-Host "The new version did not pass its start checks: $Why" -ForegroundColor Yellow
+    Write-Host "Rolling back to the previous versions..."
+    foreach ($key in $script:ImageRepos.Keys) {
+        $prev = Get-FileValue $EnvFile "${key}_PREVIOUS"
+        if ($prev) { Set-FileValue $EnvFile $key $prev }
+    }
+    $previousCompose = Join-Path $RepoRoot 'docker-compose.previous.yml'
+    if (Test-Path $previousCompose) { Copy-Item -Force $previousCompose (Join-Path $RepoRoot 'docker-compose.yml') }
+    Set-FileValue $EnvFile 'MIGRATRIX_UPGRADE_FAILED' $Target
+    $previousAgent = (Get-FileValue $EnvFile 'AGENT_TAG').TrimStart('v')
+    if ((Invoke-ComposeUp $RepoRoot) -and (Wait-AgentHealthy $previousAgent -Previous)) {
+        foreach ($key in $script:ImageRepos.Keys) { Remove-FileValue $EnvFile "${key}_PREVIOUS" }
+        Remove-Item -Force -ErrorAction SilentlyContinue $previousCompose
+        $script:FailExit = 5
+        throw "The upgrade to $Target failed and was rolled back: $Why. The previous version $previousAgent runs again and takes up the waiting work. The scheduled runner does not try $Target again; press Upgrade in Settings > Agents or run -Upgrade to try it once more. 'docker compose logs agent' in $RepoRoot shows why the new agent did not start."
+    }
+    Write-Host "The containers of this installation now:"
+    Push-Location $RepoRoot
+    try { cmd /c "docker compose ps --all 2>nul" | ForEach-Object { Write-Host "   $_" } } finally { Pop-Location }
+    $script:FailExit = 6
+    throw "The upgrade to $Target failed ($Why), and the rollback failed too ($script:HealthFailing). The agent's work waits in the queue until an agent runs. 'docker compose logs agent' in $RepoRoot shows why; contact Migratrix support with it."
+}
+
 function Install-Migratrix {
     $RepoRoot     = Split-Path $PSScriptRoot -Parent
     $EnvFile      = Join-Path $RepoRoot '.env'
     $VersionsFile = Join-Path $RepoRoot 'versions.env'
 
+    # --- -UpgradeSchedule on|off: the runner of the Upgrade button and the update window, on its own -------------
+    if ($UpgradeSchedule) {
+        if (-not (Get-FileValue $EnvFile 'MIGRATRIX_API_KEY')) {
+            throw "There is no installed agent in $RepoRoot (no .env with a key): install it first."
+        }
+        Set-UpgradeSchedule $RepoRoot $EnvFile $UpgradeSchedule
+        $script:InstallExit = 0
+        return
+    }
+
+    # --- -Unattended: the Scheduled Task's run ---------------------------------------------------------------------
+    # Every minute: nothing to do unless the agent says someone pressed Upgrade (requested), an upgrade is under way,
+    # or the release check is due. Then the released files are fetched (checked) and the fresh installer runs on.
+    if ($Unattended) {
+        $script:InstallExit = 0
+        if (-not (Test-DockerUp)) { return }
+        if (-not (Enter-UpgradeLock $RepoRoot)) { return }
+        if ($env:MIGRATRIX_UPGRADE_REFRESHED -ne '1') {
+            $state = Get-AgentUpgradeState
+            $due = $state -in @('requested', 'draining', 'at-drain-limit', 'ready-to-swap')
+            $stamp = Join-Path $RepoRoot '.upgrade-last-check'
+            $last = 0
+            if (Test-Path $stamp) { [long]::TryParse("$(Get-Content $stamp | Select-Object -First 1)".Trim(), [ref]$last) | Out-Null }
+            $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            if ($now - $last -ge $script:ReleaseCheckSeconds) { $due = $true }
+            if (-not $due) { return }
+            Write-Host ""
+            Write-Host "=== $([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')) unattended upgrade run (agent: $state)"
+            Set-Content -Path $stamp -Value "$now"
+            $base = if ($env:MIGRATRIX_BASE_URL) { $env:MIGRATRIX_BASE_URL } else { Get-FileValue $EnvFile 'MIGRATRIX_RELEASE_URL' }
+            if (-not $base) { $base = 'https://get.migratrix.com' }
+            Update-ReleaseFiles $RepoRoot $base.TrimEnd('/') (Get-FileValue $EnvFile 'MIGRATRIX_HTTPS_PROXY')
+            $env:MIGRATRIX_UPGRADE_REFRESHED = '1'
+            $env:MIGRATRIX_UPGRADE_LOCK_PID = "$PID"
+            $fresh = Join-Path $RepoRoot 'scripts\migratrix-install.ps1'
+            cmd /c "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$fresh`" -Upgrade -Unattended 2>&1" | ForEach-Object { Write-Host $_ }
+            $script:InstallExit = $LASTEXITCODE
+            return
+        }
+        $script:InstallExit = 1
+    }
+
     # --- the released image versions -------------------------------------------
     # Read before anything is written: a set that is missing or not made of fixed tags stops the install.
-    $imageKeys = @('AGENT_TAG', 'RISK_TAG', 'SQLGLOT_TAG', 'JAVA_ANALYZER_TAG', 'PYTHON_ANALYZER_TAG')
+    $imageKeys = @('AGENT_TAG', 'RISK_TAG', 'SQL_ANALYSER_TAG', 'JAVA_ANALYZER_TAG', 'PYTHON_ANALYZER_TAG')
     if (-not (Test-Path $VersionsFile)) {
         throw "$VersionsFile (the released image versions) is missing. Run the install command again: & ([scriptblock]::Create((irm https://get.migratrix.com/install.ps1))) ..."
     }
@@ -274,6 +673,9 @@ function Install-Migratrix {
             throw "There is no installed agent in $RepoRoot to upgrade (no .env with a key and a mode). Run the installer without -Upgrade to install one."
         }
         $script:Mode = $savedMode
+        if (-not $Unattended -and -not (Enter-UpgradeLock $RepoRoot)) {
+            throw "Another upgrade of this install is running (the Scheduled Task, or another window): wait for it, or follow it in $(Join-Path $RepoRoot 'logs\upgrade.log')."
+        }
     }
 
     # -Replace on a machine that already holds an install is about that install: what the command leaves out (the
@@ -351,7 +753,7 @@ This is Windows Server: the default mode (localhost) would give an agent that on
         throw "The API key is a placeholder; copy the real key from Settings > Agents in the Platform"
     }
     if ($GithubToken -match 'xxxx' -or $GithubToken -match '^<.*>$') {
-        throw "-GithubToken is a placeholder; leave it out to pull anonymously, or pass the token Migratrix gave you"
+        throw "-GithubToken is a placeholder; leave it out (the installer gets the registry login from Migratrix with the agent key), or pass the token Migratrix gave you"
     }
 
     # --- outgoing proxy ----------------------------------------------------------
@@ -376,7 +778,8 @@ This is Windows Server: the default mode (localhost) would give an agent that on
             $list = $list -replace '[\s$''"`]', ''
             # The other containers are reached by name, never through the proxy.
             $names = @()
-            foreach ($name in (@($list -split ',') + @('localhost', '127.0.0.1', 'risk-assessment', 'sqlglot', 'java-analyzer', 'python-analyzer', 'host.docker.internal'))) {
+            # 'sqlglot' (the analyser's container name before mtx-sql-analyser) is dropped from a list an earlier install wrote.
+            foreach ($name in (@($list -split ',' | Where-Object { $_.Trim() -ne 'sqlglot' }) + @('localhost', '127.0.0.1', 'risk-assessment', 'mtx-sql-analyser', 'java-analyzer', 'python-analyzer', 'host.docker.internal'))) {
                 if ($name -and ($names -notcontains $name)) { $names += $name }
             }
             $script:NoProxyValue = $names -join ','
@@ -402,15 +805,15 @@ This is Windows Server: the default mode (localhost) would give an agent that on
     if ($agentPortValue -notmatch '^\d+$') { $agentPortValue = '4002' }
     if ($httpsPortValue -eq $agentPortValue) { throw "HTTPS_PORT and AGENT_PORT are both $httpsPortValue; they must differ" }
     $dockerUp = Test-DockerUp
-    # "Own" is the container Docker Compose started from THIS folder: a running migratrix-traefik of another
+    # "Own" is the container Docker Compose started from THIS folder: a running mtx-traefik of another
     # installation folder holds its ports against this one (INST-3; the check used to exempt any container of that
     # name). A container that does not say which folder it belongs to is taken as this installation's, as before.
     $ownPorts = ""
     $otherInstallDir = ""
     if ($dockerUp) {
-        $labels = [string](cmd /c "docker ps --filter name=migratrix-traefik --format {{.Labels}} 2>nul" | Select-Object -First 1)
+        $labels = [string](cmd /c "docker ps --filter name=mtx-traefik --format {{.Labels}} 2>nul" | Select-Object -First 1)
         $otherInstallDir = Get-OtherInstallDir $labels $RepoRoot
-        if (-not $otherInstallDir) { $ownPorts = [string](cmd /c "docker ps --filter name=migratrix-traefik --format {{.Ports}} 2>nul") }
+        if (-not $otherInstallDir) { $ownPorts = [string](cmd /c "docker ps --filter name=mtx-traefik --format {{.Ports}} 2>nul") }
     }
     $taken = @()
     foreach ($check in @(@('HTTPS_PORT', $httpsPortValue, '-HttpsPort'), @('AGENT_PORT', $agentPortValue, '-AgentPort'))) {
@@ -574,6 +977,7 @@ tls:
     # The released image versions. What ran before is kept for the summary of an upgrade.
     $versionsChanged = $false
     $versionLines = @()
+    $newTags = [ordered]@{}
     # An install made by the installer of before fixed versions has one line for all five images, TAG=latest.
     # Nothing reads it any more: it is removed, and the summary says what the images ran on ("was latest").
     $legacyTag = Get-FileValue $EnvFile 'TAG'
@@ -588,12 +992,49 @@ tls:
             $versionsChanged = $true
             $was = if ($old) { " (was $old)" } else { "" }
             $versionLines += "   $key=$new$was"
-            Set-EnvVar $key $new
+            if ($Upgrade) {
+                # Not into .env yet: the running containers keep their versions until the swap (design 4.2 step 5).
+                $newTags[$key] = $new
+            } else {
+                Set-EnvVar $key $new
+            }
         }
+    }
+    # The analyser's tag before it had its own image name and the readers their own images; nothing reads it.
+    Remove-EnvVar 'SQLGLOT_TAG'
+    # The reader images of before engine packages, and the sqlglot reader (gone with code SQL lane AZ): their tags and
+    # their compose profiles. Nothing reads them; the containers they started are removed by
+    # 'docker compose up --remove-orphans' (their services are gone).
+    foreach ($key in @('READER_ORACLE_TAG', 'READER_POSTGRESQL_TAG', 'READER_BIGQUERY_TAG', 'READER_CLICKHOUSE_TAG', 'READER_TIDB_TAG', 'READER_COCKROACHDB_TAG', 'READER_SQLGLOT_TAG', 'COMPOSE_PROFILES')) {
+        Remove-EnvVar $key
     }
     Write-Host "Updated $EnvFile (MIGRATRIX_MODE=$Mode; readable by $InstallUser and Administrators only)"
     Write-Host "Image versions:"
     $versionLines | ForEach-Object { Write-Host $_ }
+    # The tags the images are pulled and checked with. An upgrade pulls with the new tags in a temporary env file
+    # (design 4.2 step 1): .env, and so the running containers, keep the versions they run until the swap.
+    $tagsFile = $EnvFile
+    $upgradeTarget = ""
+    if ($Upgrade) {
+        $script:UpgradeEnvFile = Join-Path $RepoRoot '.env.upgrade'
+        Copy-Item -Force $EnvFile $script:UpgradeEnvFile
+        Protect-File $script:UpgradeEnvFile $InstallUser
+        foreach ($key in $newTags.Keys) { Set-FileValue $script:UpgradeEnvFile $key $newTags[$key] }
+        $tagsFile = $script:UpgradeEnvFile
+        $upgradeTarget = (Get-FileValue $tagsFile 'AGENT_TAG').TrimStart('v')
+        if ($Unattended -and -not $versionsChanged -and -not (Test-PreviousTags $EnvFile)) {
+            Write-Host "Nothing to upgrade: the released versions run already."
+            $script:InstallExit = 0
+            return
+        }
+        # A version that failed its start checks here is not tried again by the runner, unless someone pressed Upgrade.
+        if ($Unattended -and (Get-FileValue $EnvFile 'MIGRATRIX_UPGRADE_FAILED') -eq $upgradeTarget -and (Get-AgentUpgradeState) -ne 'requested') {
+            Write-Host "Not upgrading: $upgradeTarget failed its start checks on this machine before and was rolled back."
+            Write-Host "   Press Upgrade in Settings > Agents, or run -Upgrade by hand, to try it again."
+            $script:InstallExit = 0
+            return
+        }
+    }
 
     # --- Windows Firewall: the HTTPS port, for a browser on another machine ------
     $HttpsPort = (Read-Lines $EnvFile | Where-Object { $_ -match '^HTTPS_PORT=\d+' } | Select-Object -Last 1) -replace '^HTTPS_PORT=', ''
@@ -619,36 +1060,26 @@ tls:
         $firewallNote = "-NoFirewall: inbound TCP $HttpsPort must be open in Windows Firewall for the agent to be reached from another machine."
     }
 
-    # --- registry login (only with a real token) ------------------------------
-    # The registry the compose file pulls from (REGISTRY in .env, e.g. ghcr.io/migratrix/).
+    # --- registry login and pull ---------------------------------------------------
+    # As migratrix-install.sh: the private images are pulled with a registry login that is never stored on this
+    # machine - no 'docker login'; the login lives only in a throw-away Docker config folder under %TEMP% (locked down
+    # with Protect-File, removed right after the pulls and at the end of the run). Where the login comes from, first
+    # that applies: -GithubToken / MIGRATRIX_GITHUB_TOKEN (an override); Migratrix, for the agent API key, while the
+    # organisation's licence lets it (POST /api/agent-install/registry-credential, the key in the request body);
+    # only when the orchestrator hands out no login (self-hosted): a login Docker already holds here, or anonymous.
+    # This runs in the run that pulls: on the elevated path that is the elevated run, which has the key from the
+    # hand-over file, so no registry login ever crosses the hand-over.
     $RegistryPrefix = (Read-Lines $EnvFile | Where-Object { $_ -match '^REGISTRY=' } | Select-Object -Last 1) -replace '^REGISTRY=', ''
     $RegistryHost = if ($RegistryPrefix) { ($RegistryPrefix -split '/')[0] } else { 'ghcr.io' }
-    # A login to the registry that Docker already holds on this machine (docker login done earlier).
-    $dockerConfigDir = if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { Join-Path $env:USERPROFILE '.docker' }
-    $dockerConfig = Join-Path $dockerConfigDir 'config.json'
-    $storedLogin = (Test-Path $dockerConfig) -and
-        [bool](Select-String -Path $dockerConfig -SimpleMatch ('"' + $RegistryHost + '"') -Quiet)
-    if ($GithubToken) {
-        if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw "-GithubToken given but docker is not installed" }
-        $GithubToken | docker login $RegistryHost -u $GithubUser --password-stdin | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            throw "$RegistryHost refused the registry token given with -GithubToken (expired or wrong?). Run the installer again with a valid token, or without -GithubToken to pull anonymously."
-        }
-        Write-Host "Logged in to $RegistryHost as $GithubUser"
-    } elseif ($storedLogin) {
-        Write-Host "No -GithubToken: the images are pulled with the $RegistryHost login already stored on this machine"
-    } else {
-        Write-Host "No -GithubToken: not logging in to $RegistryHost; the images are pulled anonymously"
-    }
+    $nothingDone = if ($Upgrade) { "Nothing changed (.env still names the versions that run)." } else { "Nothing was started." }
 
-    # --- pull the images ---------------------------------------------------------
     $dockerDown = $false
     if (-not $NoPull) {
         if (-not $dockerUp -and $Upgrade) {
             # Exit code 3, as for an install: prepared, not started (the table in the header).
             Write-Host ""
-            Write-Host "Prepared, NOT upgraded: Docker is not installed or not running, so the new images were not pulled and the containers still run the versions they had." -ForegroundColor Yellow
-            Write-Host "   .env already names the new versions: start Docker and run 'docker compose pull' and 'docker compose up -d' in $RepoRoot."
+            Write-Host "NOT upgraded: Docker is not installed or not running, so the new images were not pulled and nothing changed (.env still names the versions that run)." -ForegroundColor Yellow
+            Write-Host "   Start Docker and run the upgrade again."
             $script:InstallExit = 3
             return
         }
@@ -656,18 +1087,114 @@ tls:
             $dockerDown = $true
             Write-Host "Docker is not installed or not running: no image was pulled."
         } else {
-            Push-Location $RepoRoot
-            try { docker compose pull } finally { Pop-Location }
-            if ($LASTEXITCODE -ne 0) {
-                $what = if ($RegistryPrefix) { $RegistryPrefix } else { $RegistryHost }
-                if ($GithubToken) {
-                    throw "Could not pull the Migratrix images from $what. The registry refused the token given with -GithubToken, or the images do not exist there."
+            $login = $null
+            if ($GithubToken) {
+                $login = @{ Registry = $RegistryHost; User = $GithubUser; Password = $GithubToken; From = 'token' }
+                Write-Host "Registry login for this download: the token given with -GithubToken (not stored on this machine)."
+            } else {
+                $orchestrator = if ($OrchestratorUrl) { $OrchestratorUrl } else { Get-FileValue $EnvFile 'MIGRATRIX_ORCHESTRATOR_URL' }
+                if (-not $orchestrator) { $orchestrator = 'https://api.migratrix.com' }
+                $orchestrator = $orchestrator.TrimEnd('/')
+                $purpose = if (-not $Upgrade) { 'install' } elseif ($Unattended) { 'unattended-upgrade' } else { 'upgrade' }
+                $installerVersion = Get-FileValue $VersionsFile 'AGENT_TAG'
+                if (-not $installerVersion) { $installerVersion = 'unknown' }
+                $requestJson = @{ apiKey = $ApiKey; purpose = $purpose; installerVersion = $installerVersion; os = 'windows'; registry = $RegistryHost } |
+                    ConvertTo-Json -Compress
+                $answer = Request-RegistryCredential "$orchestrator$script:RegistryCredentialRoute" $requestJson $HttpsProxyValue
+                $requestJson = $null
+                $status = $answer.Status
+                $parsed = $null
+                if ($answer.Body) { try { $parsed = $answer.Body | ConvertFrom-Json } catch { $parsed = $null } }
+                $answer = $null
+                if ($status -eq 200) {
+                    if (-not $parsed -or -not $parsed.registry -or -not $parsed.username -or -not $parsed.password) {
+                        throw "$orchestrator answered without a usable registry login. Try again in a few minutes; if it repeats, contact Migratrix support. $nothingDone"
+                    }
+                    # Where the images are is the orchestrator's to say: a new prefix is written to .env (and the
+                    # upgrade's tag file) before the pull, so the containers start from the same images.
+                    $newPrefix = [string]$parsed.imagePrefix
+                    if ($newPrefix -and $newPrefix -ne $RegistryPrefix) {
+                        Set-EnvVar 'REGISTRY' $newPrefix
+                        if ($tagsFile -ne $EnvFile) { Set-FileValue $tagsFile 'REGISTRY' $newPrefix }
+                        $RegistryPrefix = $newPrefix
+                        Write-Host "Image registry set to $RegistryPrefix (as Migratrix names it)"
+                    }
+                    $RegistryHost = [string]$parsed.registry
+                    $login = @{ Registry = $RegistryHost; User = [string]$parsed.username; Password = [string]$parsed.password; From = 'migratrix' }
+                    $notice = [string]$parsed.notice
+                    $parsed = $null
+                    Write-Host "Registry login for this download received from Migratrix (not stored on this machine)."
+                    if ($notice) { Write-Host "Notice: $notice" -ForegroundColor Yellow }
+                } elseif ($status -eq 401) {
+                    throw "Migratrix did not accept the agent API key for downloading the images. Copy the key again from Settings > Agents (Agent API key), or generate a new one there, and run the command again. $nothingDone"
+                } elseif ($status -eq 403) {
+                    $message = if ($parsed -and $parsed.message) { ([string]$parsed.message).TrimEnd('.') } else { "Your organisation cannot download the images now" }
+                    throw "$message. The agent's images cannot be downloaded until it is resolved; contact your Migratrix account manager. $nothingDone"
+                } elseif ($status -eq 429) {
+                    $wait = if ($parsed -and $parsed.retryAfterSeconds) { [int]$parsed.retryAfterSeconds } else { 600 }
+                    throw "Too many attempts from this address; wait $([math]::Ceiling($wait / 60)) minutes and run the command again. $nothingDone"
+                } elseif ($status -eq 503 -and $parsed -and $parsed.code -eq 'NOT_CONFIGURED') {
+                    Write-Host "This Migratrix server does not hand out a registry login."
+                } elseif ($status -eq 503) {
+                    $message = if ($parsed -and $parsed.message) { [string]$parsed.message } else { "Migratrix could not hand out the registry login just now. Try again in a few minutes." }
+                    throw "$message $nothingDone"
+                } elseif ($status -eq 0) {
+                    throw "Could not reach $orchestrator to get the registry login (behind a proxy? use -Proxy). $nothingDone"
+                } else {
+                    throw "$orchestrator answered HTTP $status when asked for the registry login. Try again in a few minutes; if it repeats, contact Migratrix support. $nothingDone"
                 }
-                if ($storedLogin) {
-                    throw "Could not pull the Migratrix images from $what. The registry refused the $RegistryHost login stored on this machine, or the images do not exist there. If Migratrix gave you a registry token, run the installer again with -GithubToken <token>."
-                }
-                throw "Could not pull the Migratrix images from $what. The registry refused anonymous access. If Migratrix gave you a registry token, run the installer again with -GithubToken <token>; otherwise contact Migratrix support."
             }
+
+            if ($login) {
+                $pullDir = New-PullConfig $login.Registry $login.User $login.Password $InstallUser
+                $login.Password = $null
+                $pulled = $false
+                try { $pulled = Invoke-PrivateImagePull $pullDir $RegistryPrefix $tagsFile } finally { Remove-PullConfig }
+                if (-not $pulled) {
+                    if ($login.From -eq 'token') {
+                        throw "$RegistryHost refused the token given with -GithubToken (expired or wrong?), or the images do not exist there. Run the command again with a valid token, or without -GithubToken to get the login from Migratrix. $nothingDone"
+                    }
+                    throw "$RegistryHost refused the registry login Migratrix gave (it may be being renewed). Try again in a few minutes; if it repeats, contact Migratrix support. $nothingDone"
+                }
+                # Traefik is public: pulled with the normal config, by compose.
+                Push-Location $RepoRoot
+                try { docker compose --env-file "$tagsFile" pull traefik } finally { Pop-Location }
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Could not pull the Traefik image (traefik) from Docker Hub. Check this machine's access to it, and run the command again. $nothingDone"
+                }
+            } else {
+                # A self-hosted orchestrator: the login Docker already holds on this machine, or anonymous, as before.
+                $dockerConfigDir = if ($env:DOCKER_CONFIG) { $env:DOCKER_CONFIG } else { Join-Path $env:USERPROFILE '.docker' }
+                $dockerConfig = Join-Path $dockerConfigDir 'config.json'
+                $storedLogin = (Test-Path $dockerConfig) -and
+                    [bool](Select-String -Path $dockerConfig -SimpleMatch ('"' + $RegistryHost + '"') -Quiet)
+                if ($storedLogin) { Write-Host "The images are pulled with the $RegistryHost login already stored on this machine." }
+                else { Write-Host "The images are pulled from $RegistryHost anonymously." }
+                Push-Location $RepoRoot
+                try { docker compose --env-file "$tagsFile" pull } finally { Pop-Location }
+                if ($LASTEXITCODE -ne 0) {
+                    $what = if ($RegistryPrefix) { $RegistryPrefix } else { $RegistryHost }
+                    $why = if ($storedLogin) { "the registry refused the login stored on this machine, or the images do not exist there" } else { "the registry refused anonymous access" }
+                    throw "Could not pull the Migratrix images from ${what}: $why. If Migratrix gave you a registry token, set MIGRATRIX_GITHUB_TOKEN and run the command again. $nothingDone"
+                }
+            }
+        }
+    }
+
+    # --- the engine packages' key: checked before anything starts --------------------
+    # As migratrix-install.sh: the packages are not in the image (the agent downloads them on demand into
+    # mtx-engine-packages, empty at install), so only the analyser's trust key is checked here: present, and a key.
+    # Each package is verified when the agent writes it and again when the analyser loads it.
+    if ($dockerUp) {
+        $analyserImage = "${RegistryPrefix}mtx-sql-analyser:" + (Get-FileValue $tagsFile 'SQL_ANALYSER_TAG')
+        cmd /c "docker image inspect $analyserImage >nul 2>&1"
+        if ($LASTEXITCODE -eq 0) {
+            docker run --rm --network none --entrypoint /app/analyser/Migratrix.SqlAnalyser $analyserImage packages verify --key-only
+            if ($LASTEXITCODE -ne 0) {
+                throw "$analyserImage failed its engine-package key check (see above): its trust key is missing or unreadable. The image is not the one Migratrix built, or it was changed. Nothing was started. Pull it again; if it repeats, contact Migratrix support."
+            }
+        } else {
+            Write-Warning "$analyserImage is not on this machine, so its engine-package key was not checked; the analyser checks it when it starts."
         }
     }
 
@@ -676,7 +1203,7 @@ tls:
     # image's own list followed by the extra CA. Rebuilt on every run (a new image may carry a newer list).
     $caNote = ""
     if (Test-Path $ExtraCa) {
-        $agentImage = "${RegistryPrefix}migratrix-agent:" + (Get-FileValue $EnvFile 'AGENT_TAG')
+        $agentImage = "${RegistryPrefix}mtx-agent:" + (Get-FileValue $tagsFile 'AGENT_TAG')
         $tmpBundle = Join-Path $env:TEMP ("migratrix-ca-" + [guid]::NewGuid().ToString('N') + ".pem")
         $built = $false
         if ($dockerUp) {
@@ -710,30 +1237,164 @@ tls:
         }
     }
 
-    # --- upgrade: restart on the new images ---------------------------------------
+    # --- upgrade: prefetch, drain, swap, health wait, rollback (PD-9a design 4.2-4.3, 4.5) -------------------------
     if ($Upgrade) {
         Write-Host ""
         if ($NoPull) {
+            # -NoPull keeps its meaning: .env names the new versions, nothing is pulled or restarted (nor drained).
+            foreach ($key in $newTags.Keys) { Set-EnvVar $key $newTags[$key] }
             Write-Host ".env names the released versions (-NoPull: nothing was pulled or restarted). To move the containers to them:" -ForegroundColor Green
-            Write-Host "   cd `"$RepoRoot`""
-            Write-Host "   docker compose pull"
-            Write-Host "   docker compose up -d"
+            Write-Host "   scripts\migratrix-install.ps1 -Upgrade"
+            Write-Host "   (It gets the registry login from Migratrix, pulls the images, and lets the agent finish its work first.)"
             $script:InstallExit = 0
             return
         }
-        Push-Location $RepoRoot
-        try { docker compose up -d --remove-orphans } finally { Pop-Location }
-        if ($LASTEXITCODE -ne 0) {
-            Write-Host "Nothing was removed. The containers of this installation now:"
-            Push-Location $RepoRoot
-            try { cmd /c "docker compose ps --all 2>nul" | ForEach-Object { Write-Host "   $_" } } finally { Pop-Location }
-            throw "The new images were pulled but the containers could not be restarted; see the message above. Run 'docker compose up -d' in $RepoRoot once it is solved ('docker compose down' there stops the containers that are running)."
-        }
-        if ($versionsChanged) {
-            Write-Host "Upgraded. The agent restarts and reconnects by itself; Settings > Agents on the Platform shows its version." -ForegroundColor Green
-        } else {
+
+        if (-not $versionsChanged) {
+            if (Test-PreviousTags $EnvFile) {
+                # An upgrade stopped after its swap (the machine or this window was stopped): finished here.
+                Write-Host "An upgrade to $upgradeTarget was swapped but not finished: checking the agent..."
+                if (-not (Wait-AgentHealthy $upgradeTarget)) { Invoke-Rollback $RepoRoot $EnvFile $upgradeTarget $script:HealthFailing }
+                Complete-Upgrade $RepoRoot $EnvFile $RegistryPrefix
+                Write-Host "Upgraded to $upgradeTarget; the previous images are removed." -ForegroundColor Green
+                $script:InstallExit = 0
+                return
+            }
             Write-Host "Already on the released versions; nothing to upgrade." -ForegroundColor Green
+            $script:InstallExit = 0
+            return
         }
+
+        $agentChanged = $newTags.Contains('AGENT_TAG')
+        $agentState = Get-AgentUpgradeState
+        $agentRunning = [bool](@(cmd /c "docker ps --format {{.Names}} 2>nul") -contains $script:AgentContainer)
+
+        # Step 5: the versions that run are kept as <KEY>_PREVIOUS, the new ones written, the containers recreated.
+        $swap = {
+            foreach ($key in $newTags.Keys) {
+                $old = Get-FileValue $EnvFile $key
+                if ($old) { Set-EnvVar "${key}_PREVIOUS" $old }
+                Set-EnvVar $key $newTags[$key]
+            }
+            if (-not (Invoke-ComposeUp $RepoRoot)) {
+                Invoke-Rollback $RepoRoot $EnvFile $upgradeTarget "the containers could not be started on the new versions (see the message above)"
+            }
+        }
+
+        if ($agentChanged -and $agentState -ne 'unreachable') {
+            # --- 2. prefetch: the new image's lock to the running agent, which fetches its engines ahead (not fatal)
+            $newAgentImage = "${RegistryPrefix}mtx-agent:" + (Get-FileValue $tagsFile 'AGENT_TAG')
+            Write-Host "Fetching the engines of $upgradeTarget ahead; the agent keeps working meanwhile..."
+            $lockFile = Join-Path $env:TEMP ("migratrix-lock-" + [guid]::NewGuid().ToString('N') + ".json")
+            try {
+                # cmd writes the bytes as they are; PowerShell 5 would re-encode redirected text.
+                cmd /c "docker run --rm --network none --entrypoint cat $newAgentImage $script:AgentLockInImage > `"$lockFile`" 2>nul"
+                if ($LASTEXITCODE -eq 0 -and (Test-Path $lockFile) -and (Get-Item $lockFile).Length -gt 0 -and (Test-AgentHasVerbs)) {
+                    cmd /c "docker exec -i $script:AgentContainer $script:AgentCli engines prefetch --target $upgradeTarget --images-ready --lock - < `"$lockFile`" 2>&1" |
+                        ForEach-Object { Write-Host "   $_" }
+                } else {
+                    Write-Host "   The new image's engines lock could not be read: the new agent fetches its engines when it starts (slower)."
+                }
+            } finally { Remove-Item -Force -ErrorAction SilentlyContinue $lockFile }
+
+            # --- 3. begin: the orchestrator grants it (window, idle, one at a time)
+            if ($agentState -in @('draining', 'at-drain-limit', 'ready-to-swap')) {
+                Write-Host "An upgrade is already under way on the agent ($agentState): following it."
+            } else {
+                $trigger = 'command-line'
+                if ($Unattended) {
+                    # A start someone asked for with the Upgrade button is a manual upgrade; otherwise the customer's window.
+                    $trigger = if ($agentState -eq 'requested') { 'platform' } else { 'automatic' }
+                }
+                $answer = Invoke-AgentVerb "upgrade begin --target $upgradeTarget --trigger $trigger"
+                if ($answer.Exit -ne 0) {
+                    if ($answer.Exit -eq 2) {
+                        Write-Host "Upgrade not started: the agent stopped answering. Nothing changed; run the upgrade again."
+                    } else {
+                        $code = if ($answer.Lines.Count -gt 1) { $answer.Lines[1] } else { 'refused' }
+                        $why = (@($answer.Lines | Select-Object -Skip 2) -join ' ').Trim()
+                        Write-Host "Upgrade not started: $code$(if ($why) { " - $why" })"
+                        Write-Host "   Nothing changed. The new images are pulled, so the next try takes seconds."
+                        if ($code -eq 'MANUAL_MODE') { Write-Host "   This agent upgrades only when someone asks: Upgrade in Settings > Agents, or -Upgrade." }
+                        if ($code -in @('OUTSIDE_WINDOW', 'NOT_IDLE')) { Write-Host "   The scheduled runner tries again; Settings > Agents > Updates holds the window." }
+                    }
+                    $script:InstallExit = 0
+                    return
+                }
+                Write-Host "Upgrade to $upgradeTarget granted: the agent takes no new work and finishes what runs ($($answer.Lines | Select-Object -Skip 1 -First 1))."
+                if (-not $Unattended) { Write-Host "   Closing this window does not stop the drain: cancel it in Settings > Agents on the Platform." }
+            }
+
+            # --- 4. wait for the drain
+            $lastStatus = ""; $limitSaid = $false; $lost = 0
+            while ($true) {
+                $answer = Invoke-AgentVerb 'upgrade status'
+                $state = if ($answer.Lines.Count -gt 0) { "$($answer.Lines[0])".Trim() } else { 'unreachable' }
+                if ($answer.Exit -eq 2 -or $state -eq 'unreachable') {
+                    $lost += 5
+                    if ($lost -ge 180) {
+                        Write-Host "Upgrade postponed: the agent stopped during the drain. Docker starts it again on the version it had, and it recovers what it was doing as after any restart. Nothing changed; run the upgrade again."
+                        $script:InstallExit = 0
+                        return
+                    }
+                    Start-Sleep -Seconds 5
+                    continue
+                }
+                $lost = 0
+                $text = $answer.Lines -join "`n"
+                if ($text -ne $lastStatus) { $answer.Lines | ForEach-Object { Write-Host "   $_" }; $lastStatus = $text }
+                if ($state -eq 'ready-to-swap') { break }
+                if ($state -eq 'at-drain-limit' -and -not $limitSaid) {
+                    $limitSaid = $true
+                    Write-Host "The drain limit is reached and work that is never cut still runs (listed above). Nothing is cut without a person: in Settings > Agents on the Platform choose wait longer, cancel, or force (after seeing what would be cut). This waits for that choice."
+                }
+                if ($state -in @('aborted', 'idle', 'refused')) {
+                    Write-Host "Upgrade postponed$(if ($answer.Lines.Count -gt 1) { ': ' + $answer.Lines[1] })."
+                    Write-Host "   Nothing changed; the agent takes up its work again on the version it runs."
+                    $script:InstallExit = 0
+                    return
+                }
+                Start-Sleep -Seconds 5
+            }
+
+            # --- 5. swap, 6. health wait, 7. finish
+            Write-Host ""
+            Write-Host "Drained. Swapping to the new versions..."
+            & $swap
+            Write-Host "Waiting for the new agent to pass its start checks..."
+            if (-not (Wait-AgentHealthy $upgradeTarget)) { Invoke-Rollback $RepoRoot $EnvFile $upgradeTarget $script:HealthFailing }
+            Complete-Upgrade $RepoRoot $EnvFile $RegistryPrefix
+            Write-Host "Upgraded to $upgradeTarget. The agent took up the work that waited; the previous images are removed." -ForegroundColor Green
+            Write-Host "   Settings > Agents on the Platform shows its version.   docker compose logs -f agent   shows it working."
+            $script:InstallExit = 0
+            return
+        }
+
+        if ($agentChanged -and $Unattended) {
+            # The runner never restarts an agent that cannot drain: a database change is never cut without a person.
+            if ($agentRunning) {
+                Write-Host "Not upgrading: the running agent is of a version that cannot finish its work before an upgrade. Run -Upgrade by hand once; from then on the Upgrade button and the update window work."
+            } else {
+                Write-Host "Not upgrading: no agent runs here. Start it (docker compose up -d), or run -Upgrade by hand."
+            }
+            $script:InstallExit = 0
+            return
+        }
+        if ($agentChanged) {
+            if ($agentRunning) {
+                Write-Warning "The running agent is of a version without the upgrade drain: it is restarted now, as by earlier upgrades. What it was doing is recovered by the new agent as after any restart."
+            } else {
+                Write-Host "No agent runs: the new versions are started."
+            }
+        }
+        & $swap
+        $waitFor = (Get-FileValue $EnvFile 'AGENT_TAG').TrimStart('v')
+        if ($agentChanged -or (Test-AgentHasVerbs)) {
+            Write-Host "Waiting for the agent to pass its start checks..."
+            if (-not (Wait-AgentHealthy $waitFor)) { Invoke-Rollback $RepoRoot $EnvFile $upgradeTarget $script:HealthFailing }
+        }
+        Complete-Upgrade $RepoRoot $EnvFile $RegistryPrefix
+        Write-Host "Upgraded. Settings > Agents on the Platform shows the agent's version; the previous images are removed." -ForegroundColor Green
         Write-Host "   docker compose logs -f agent   shows the agent starting."
         $script:InstallExit = 0
         return
@@ -744,10 +1405,8 @@ tls:
         # Not the green "Done", and not exit 0: nothing was pulled and nothing runs (onboarding trials ERR-05).
         Write-Host "Prepared, NOT started (mode: $Mode): Docker is not installed or not running on this machine." -ForegroundColor Yellow
         Write-Host "   The settings are in $EnvFile, but no image was pulled and no container runs."
-        Write-Host "   Start Docker Desktop (or install it: https://docs.docker.com/get-docker/), then:"
-        Write-Host "   cd `"$RepoRoot`""
-        Write-Host "   docker compose pull"
-        Write-Host "   docker compose up -d"
+        Write-Host "   Start Docker Desktop (or install it: https://docs.docker.com/get-docker/), then run the same command again:"
+        Write-Host "   it gets the registry login from Migratrix, pulls the images and starts the agent."
         if ($caNote) { Write-Host "   $caNote" }
         if ($firewallNote) { Write-Host "   $firewallNote" }
         Write-Host "   (To prepare the files on purpose without Docker, run the installer with -NoPull: it then ends with exit code 0.)"
@@ -860,5 +1519,9 @@ try {
     $script:InstallExit = if ($script:FailExit) { $script:FailExit } else { 1 }
 } finally {
     if ($SecretsFile) { Remove-Item -Force -ErrorAction SilentlyContinue $SecretsFile }
+    if ($script:UpgradeEnvFile) { Remove-Item -Force -ErrorAction SilentlyContinue $script:UpgradeEnvFile }
+    # The throw-away Docker config of the image pulls, with the registry login in it.
+    if ($script:PullConfigDir) { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $script:PullConfigDir }
+    if ($script:UpgradeLockDir) { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $script:UpgradeLockDir }
 }
 exit $script:InstallExit

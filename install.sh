@@ -4,8 +4,9 @@
 #
 # This is the PUBLIC one-liner entrypoint. It downloads the compose file, the
 # .env template, the released image versions and the real installer into a working
-# directory, then hands off to the installer. The installer pulls the container images (ghcr.io): anonymously,
-# or with --github-token when Migratrix gave you a registry token.
+# directory, then hands off to the installer. The installer pulls the container images (ghcr.io) with a registry
+# login it fetches from Migratrix with the agent API key, while the organisation's licence is active; nothing is
+# stored on the machine. --github-token remains an override.
 #
 # Usage:
 #   curl -fsSL https://get.migratrix.com/install.sh | bash -s -- --api-key <key from Settings → Agents>
@@ -54,9 +55,11 @@ check_proxy_url() { # check_proxy_url <what> <value>
   esac
 }
 PROXY_OPTION=0
+UPGRADING=0
 ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
+    --upgrade) UPGRADING=1; ARGS+=("$1"); shift ;;
     --proxy)
       if [ $# -lt 2 ] || [ -z "$2" ]; then
         echo "error: --proxy needs a value: the proxy's URL, or none. Nothing was installed." >&2; exit 1
@@ -87,7 +90,9 @@ fi
 # an existing installation's compose file) exactly as it was, so "Nothing was installed" is true (N-R2A-6).
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/migratrix-bootstrap.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
-mkdir -p "$STAGE/scripts"
+mkdir -p "$STAGE/scripts" "$STAGE/upgrade-timer"
+# The templates of the upgrade runner (migratrix-install.sh --upgrade-schedule on): systemd, launchd, cron.
+TIMER_FILES="migratrix-upgrade.service migratrix-upgrade.timer com.migratrix.upgrade.plist migratrix-upgrade.cron"
 
 fetch() { curl -fsSL "$BASE/$1" -o "$STAGE/$2" && echo "  fetched $1"; }
 fail_download() {
@@ -99,6 +104,7 @@ fetch docker-compose.yml   docker-compose.yml           || fail_download docker-
 fetch .env.example         .env.example                 || fail_download .env.example
 fetch versions.env         versions.env                 || fail_download versions.env
 fetch migratrix-install.sh scripts/migratrix-install.sh || fail_download migratrix-install.sh
+for f in $TIMER_FILES; do fetch "upgrade-timer/$f" "upgrade-timer/$f" || fail_download "upgrade-timer/$f"; done
 
 # --- integrity: every fetched file must match the published checksum ----------
 sha256_of() {
@@ -127,13 +133,21 @@ verify docker-compose.yml   docker-compose.yml
 verify .env.example         .env.example
 verify versions.env         versions.env
 verify migratrix-install.sh scripts/migratrix-install.sh
+for f in $TIMER_FILES; do verify "upgrade-timer/$f" "upgrade-timer/$f"; done
 echo "  checksums ok"
 
 # --- checked: now, and only now, into the working directory -------------------
-mkdir -p "$WORKDIR/scripts"
+mkdir -p "$WORKDIR/scripts" "$WORKDIR/upgrade-timer"
+# An upgrade keeps the compose file the containers run on until the new versions are healthy: the installer's
+# rollback puts it back (PD-9b U-3). Kept once: an upgrade that was postponed keeps the one that still runs.
+if [ "$UPGRADING" = "1" ] && [ -f "$WORKDIR/docker-compose.yml" ] && [ ! -f "$WORKDIR/docker-compose.previous.yml" ] \
+   && ! cmp -s "$WORKDIR/docker-compose.yml" "$STAGE/docker-compose.yml"; then
+  cp "$WORKDIR/docker-compose.yml" "$WORKDIR/docker-compose.previous.yml"
+fi
 for f in docker-compose.yml .env.example versions.env scripts/migratrix-install.sh; do
   mv -f "$STAGE/$f" "$WORKDIR/$f"
 done
+for f in $TIMER_FILES; do mv -f "$STAGE/upgrade-timer/$f" "$WORKDIR/upgrade-timer/$f"; done
 chmod +x "$WORKDIR/scripts/migratrix-install.sh"
 trap - EXIT
 rm -rf "$STAGE"

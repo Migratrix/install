@@ -1,0 +1,4 @@
+# The Migratrix agent's upgrade runner (PD-9b U-3) where systemd is missing: one crontab line, every minute.
+# Installed by:  migratrix-install.sh --upgrade-schedule on     Removed by:  --upgrade-schedule off
+# The run writes its own log (@LOG@) when it has something to do; the line ends with the marker the installer finds.
+* * * * * PATH=/usr/local/bin:/usr/bin:/bin MIGRATRIX_DIR="@MIGRATRIX_DIR@" MIGRATRIX_BASE_URL="@BASE_URL@" /bin/bash "@INSTALLER@" --upgrade --unattended >/dev/null 2>&1 # migratrix-upgrade

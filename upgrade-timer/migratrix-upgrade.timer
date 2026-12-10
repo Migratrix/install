@@ -1,0 +1,11 @@
+# Starts migratrix-upgrade.service every minute (PD-9b U-3). A run that is still going (a drain) is not started twice.
+[Unit]
+Description=Migratrix agent upgrade runner, every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

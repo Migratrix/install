@@ -20,12 +20,30 @@
 #                        [--github-token <TOKEN>] [--github-user <USER>] [--no-pull] \
 #                        [--proxy <URL>] [--no-proxy <LIST>] [--ca-file <PEM>] \
 #                        [--https-port <PORT>] [--agent-port <PORT>] [--replace]
-#   migratrix-install.sh --upgrade [--github-token <TOKEN>] [--github-user <USER>] [--no-pull] \
+#   migratrix-install.sh --upgrade [--unattended] [--github-token <TOKEN>] [--github-user <USER>] [--no-pull] \
 #                        [--proxy <URL>] [--no-proxy <LIST>] [--ca-file <PEM>] [--replace]
+#   migratrix-install.sh --upgrade-schedule on|off
 #
-# Exit codes: 0 done; 1 an error (the message says which); 3 the files are prepared but Docker is not installed
-# or not running, so nothing was pulled or started (with --upgrade: .env names the new versions and the containers
-# still run the old ones); 4 a port the agent publishes is already in use on this machine (nothing was written).
+# Exit codes: 0 done (with --upgrade also: nothing to upgrade, or the upgrade was refused or postponed - the
+# reason is printed and nothing changed); 1 an error (the message says which); 3 the files are prepared but Docker
+# is not installed or not running, so nothing was pulled or started (with --upgrade: nothing changed); 4 a port the
+# agent publishes is already in use on this machine (nothing was written); 5 --upgrade: the new version failed its
+# start checks and the previous one runs again (rolled back); 6 --upgrade: the rollback failed too (both errors are
+# printed; the agent's work waits in the queue until an agent runs).
+#
+# Agent upgrade by drain in place (PD-9a design 4.2, decisions O-U1..O-U12): --upgrade pulls the new images with
+# the new tags in a temporary env file (.env is not touched), hands the new agent image's engines lock to the
+# running agent so it fetches the engines ahead (prefetch), asks the agent to begin (the orchestrator grants it:
+# window, idle, one upgrade at a time), waits while the agent finishes its work (drain), then swaps: the previous
+# tags are kept in .env as <KEY>_PREVIOUS, the new ones written, and the containers recreated. The new agent must
+# answer "active" within 5 minutes (15 when the orchestrator cannot be reached, O-U7), or the previous versions
+# are put back (rollback). A database change is never cut by the installer: at the drain limit a manual upgrade
+# waits for the person's choice in the Platform (wait longer / cancel / force).
+#
+# --unattended is the scheduled runner's run (--upgrade-schedule on): every minute it asks the local agent whether
+# someone pressed Upgrade in Settings > Agents, and every 15 minutes it fetches the released set (checked against
+# SHA256SUMS). Whether it upgrades on its own is the customer's choice in Settings > Agents > Updates: manual by
+# default; automatic only in the customer's window. Its output goes to logs/upgrade.log.
 #
 # Outgoing proxy: --proxy, or HTTPS_PROXY / HTTP_PROXY / NO_PROXY of the environment the installer runs in, are
 # written to .env (MIGRATRIX_HTTPS_PROXY, MIGRATRIX_HTTP_PROXY, MIGRATRIX_NO_PROXY) and given to the containers
@@ -39,6 +57,11 @@
 # A second agent on a key whose agent is connected is refused and keeps trying. --replace makes this
 # installation take over from the one that is connected, once (MIGRATRIX_AGENT_REPLACE in .env).
 #
+# SQL engines: the SQL analyser (mtx-sql-analyser) always runs. Nothing is chosen at install:
+# the parser of an engine the analyser does not read itself (Oracle, PostgreSQL, BigQuery, ...) is a signed engine
+# package that the agent downloads when the engine is picked in a connection form, into the volume
+# mtx-engine-packages (ENGINE-DELIVERY-DESIGN). The agent reaches the registry through the proxy below, if any.
+#
 # Image versions: the installer writes the released image tags (versions.env, downloaded and checked by the
 # bootstrap) into .env. They are fixed tags - nothing here follows "latest" - so the machine stays on them until
 # the installer is run again with --upgrade, which keeps the key, the mode and the host of the install, writes
@@ -47,8 +70,10 @@
 # The agent key: --api-key, or the MIGRATRIX_API_KEY environment variable, or - with neither - the installer asks
 # for it without echoing it (nothing in the shell history or the process list).
 #
-# Images: without --github-token the installer does not log in to the registry and pulls the images anonymously;
-# when the registry refuses, it stops with a message saying so (it never logs in with a placeholder).
+# Images: the installer gets a registry login for the download from Migratrix with the agent API key, while the
+# organisation's licence is active, and pulls the images with it from a throw-away Docker config: no `docker login`,
+# nothing stored on this machine. --github-token (or MIGRATRIX_GITHUB_TOKEN) remains an override. An orchestrator
+# that hands out no login (self-hosted) leaves the pull to a login already stored here, or anonymous.
 #
 # No signing key is needed: the agent validates sign-in tokens with the public keys its orchestrator
 # publishes at <orchestrator-url>/.well-known/jwks.json.
@@ -70,12 +95,17 @@ CA_FILE=""
 HTTPS_PORT_OPT=""
 AGENT_PORT_OPT=""
 REPLACE=0
+UNATTENDED=0
+UPGRADE_SCHEDULE=""
+# Kept for the unattended run, which runs the freshly downloaded installer with the same options.
+ORIGINAL_ARGS=("$@")
 
 usage() {
   cat >&2 <<EOF
 Usage: $0 [--api-key <KEY>] [--mode <MODE>] [--host <HOST>] [--orchestrator-url <URL>] [--github-token <TOKEN>] [--github-user <USER>] [--no-pull]
           [--proxy <URL>] [--no-proxy <LIST>] [--ca-file <PEM>] [--https-port <PORT>] [--agent-port <PORT>] [--replace]
-       $0 --upgrade [--github-token <TOKEN>] [--github-user <USER>] [--no-pull] [--proxy <URL>] [--no-proxy <LIST>] [--ca-file <PEM>] [--replace]
+       $0 --upgrade [--unattended] [--github-token <TOKEN>] [--github-user <USER>] [--no-pull] [--proxy <URL>] [--no-proxy <LIST>] [--ca-file <PEM>] [--replace]
+       $0 --upgrade-schedule on|off
 
   --api-key       Migratrix agent API key, from Settings → Agents in the Platform. Without it the installer
                   reads MIGRATRIX_API_KEY from the environment, or asks for the key without echoing it.
@@ -88,11 +118,17 @@ Usage: $0 [--api-key <KEY>] [--mode <MODE>] [--host <HOST>] [--orchestrator-url 
                     managed:   ignored (assigned by Migratrix at registration)
   --orchestrator-url  The orchestrator the agent connects to (default: https://api.migratrix.com;
                   on-premise: your own orchestrator's URL)
-  --github-token  Registry read token for ghcr.io, when Migratrix gave you one (omit to pull anonymously)
-  --github-user   User for the ghcr.io login (default: migratrix-bot)
+  --github-token  Override: a registry read token for ghcr.io to pull with instead of the login the installer
+                  gets from Migratrix with the agent key (also MIGRATRIX_GITHUB_TOKEN). Never stored.
+  --github-user   User for that token (default: migratrix-bot)
   --no-pull       Do not pull the images now (local builds, or Docker not running yet)
   --upgrade       Move an installed agent to the released image versions: keeps its key, mode and host,
-                  writes the new versions into .env, pulls them and restarts the containers
+                  pulls the new images, lets the running agent finish its work (drain), then swaps to the
+                  new versions; rolls back when the new agent does not start
+  --unattended    With --upgrade: the scheduled runner's run (no questions; output to logs/upgrade.log)
+  --upgrade-schedule on|off
+                  Install or remove the runner that lets the Platform's Upgrade button and an automatic
+                  update window work (a systemd timer, cron, or a launchd job on macOS). On its own.
   --proxy         The outgoing proxy the agent and the Risk Assessment API use to reach Migratrix, for example
                   http://proxy.example.com:3128. Without it the installer takes HTTPS_PROXY / HTTP_PROXY /
                   NO_PROXY from the environment, or keeps what .env already holds. "--proxy none" removes it.
@@ -109,7 +145,7 @@ Usage: $0 [--api-key <KEY>] [--mode <MODE>] [--host <HOST>] [--orchestrator-url 
                   The takeover happens once: the agent remembers that it used it.
 
 Exit codes: 0 done; 1 error; 3 prepared, but Docker is not installed or not running (nothing pulled or started);
-            4 a published port is already in use (nothing written).
+            4 a published port is already in use (nothing written); 5 upgrade rolled back; 6 rollback failed.
 EOF
   exit "${1:-1}"
 }
@@ -137,6 +173,11 @@ while [ $# -gt 0 ]; do
     --https-port)   HTTPS_PORT_OPT="${2:-}"; shift 2 ;;
     --agent-port)   AGENT_PORT_OPT="${2:-}"; shift 2 ;;
     --replace)      REPLACE=1; shift ;;
+    --unattended)   UNATTENDED=1; shift ;;
+    --upgrade-schedule) UPGRADE_SCHEDULE="${2:-}"; shift; [ $# -gt 0 ] && shift ;;
+    --readers|--add-reader)
+      # The reader images are gone: engine parsers are packages the agent downloads on demand.
+      echo "error: $1 is no longer an option: the SQL readers are engine packages now, downloaded by the agent when an engine is picked in a connection form" >&2; hint ;;
     -h|--help) usage 0 ;;
     *) echo "error: unknown argument: $1" >&2; hint ;;
   esac
@@ -155,9 +196,272 @@ value_of() { # value_of <file> <key>
   grep -E "^$2=" "$1" | tail -n1 | cut -d= -f2- | tr -d '\r' || true
 }
 
+# A key of .env (or of the file given third) set to a value / removed.
+set_env() {
+  local key="$1" val="$2" file="${3:-$ENV_FILE}" tmp
+  if grep -qE "^${key}=" "$file"; then
+    tmp="$(mktemp)"; grep -vE "^${key}=" "$file" > "$tmp" || true; cat "$tmp" > "$file"; rm -f "$tmp"
+  fi
+  printf '%s=%s\n' "$key" "$val" >> "$file"
+}
+unset_env() {
+  local key="$1" file="${2:-$ENV_FILE}" tmp
+  if grep -qE "^${key}=" "$file"; then
+    tmp="$(mktemp)"; grep -vE "^${key}=" "$file" > "$tmp" || true; cat "$tmp" > "$file"; rm -f "$tmp"
+  fi
+}
+
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
+  elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
+  else echo ""; fi
+}
+
+# --- agent upgrade by drain in place (PD-9a design 4.2-4.4, PD-9b lane U-3) ------------------------------------------
+# The running agent answers `upgrade begin|status|health` and `engines prefetch` (lane U-2) through its own binary in
+# its container. Its control file exists only while an agent that has these verbs runs: it is checked before every
+# verb, because an agent image without them would take the verb for its arguments and start a second agent process.
+AGENT_CONTAINER="mtx-agent"
+AGENT_CLI="/app/agent/migratrix-agent"
+AGENT_CONTROL_FILE="/data/migratrix/upgrade-control.json"
+AGENT_LOCK_IN_IMAGE="/app/agent/engines.lock.json"
+LOG_DIR="$REPO_ROOT/logs"
+UPGRADE_LOG="$LOG_DIR/upgrade.log"
+UPGRADE_LOCK="$REPO_ROOT/.upgrade.lock"
+UPGRADE_STAMP="$REPO_ROOT/.upgrade-last-check"
+UPGRADE_ENV="$REPO_ROOT/.env.upgrade"
+PREVIOUS_COMPOSE="$REPO_ROOT/docker-compose.previous.yml"
+TIMER_DIR="$REPO_ROOT/upgrade-timer"
+INSTALLER_PATH="$REPO_ROOT/scripts/migratrix-install.sh"
+RELEASE_BASE="${MIGRATRIX_BASE_URL:-https://get.migratrix.com}"
+# The released files the unattended run refreshes, as published (SHA256SUMS names them so).
+RELEASE_FILES="docker-compose.yml .env.example versions.env migratrix-install.sh upgrade-timer/migratrix-upgrade.service upgrade-timer/migratrix-upgrade.timer upgrade-timer/com.migratrix.upgrade.plist upgrade-timer/migratrix-upgrade.cron"
+TIMER_FILES="upgrade-timer/migratrix-upgrade.service upgrade-timer/migratrix-upgrade.timer upgrade-timer/com.migratrix.upgrade.plist upgrade-timer/migratrix-upgrade.cron"
+# How often the unattended run looks for a new release (design 4.4); the Upgrade button is seen within a minute.
+RELEASE_CHECK_SECONDS=900
+LOCK_TAKEN=0
+
+on_exit() {
+  rm -f "$UPGRADE_ENV"
+  # The throw-away Docker config of the image pulls, with the registry login in it (see "registry login and pull").
+  if [ -n "${PULL_CONFIG:-}" ]; then rm -rf "$PULL_CONFIG"; fi
+  if [ "$LOCK_TAKEN" = "1" ]; then rm -rf "$UPGRADE_LOCK"; fi
+  return 0
+}
+
+# One upgrade at a time on this machine (the runner and a person's --upgrade). Kept across the unattended run's
+# re-run of the refreshed installer, which is the same process (exec).
+take_upgrade_lock() {
+  local holder
+  if mkdir "$UPGRADE_LOCK" 2>/dev/null; then
+    echo "$$" > "$UPGRADE_LOCK/pid"
+  else
+    holder="$(cat "$UPGRADE_LOCK/pid" 2>/dev/null || true)"
+    if [ "$holder" != "$$" ]; then
+      if [ -n "$holder" ] && kill -0 "$holder" 2>/dev/null; then return 1; fi
+      rm -rf "$UPGRADE_LOCK"
+      mkdir "$UPGRADE_LOCK" 2>/dev/null || return 1
+      echo "$$" > "$UPGRADE_LOCK/pid"
+    fi
+  fi
+  LOCK_TAKEN=1
+  trap on_exit EXIT
+  return 0
+}
+
+agent_has_verbs() {
+  docker exec "$AGENT_CONTAINER" test -f "$AGENT_CONTROL_FILE" >/dev/null 2>&1
+}
+
+# agent_verb <verb> <args...>: the agent's answer on stdout; exit 0/1 as the verb answers, 2 when no agent answers.
+agent_verb() {
+  if ! agent_has_verbs; then echo "unreachable"; return 2; fi
+  docker exec "$AGENT_CONTAINER" "$AGENT_CLI" "$@" 2>&1
+}
+
+# The first line of `upgrade status`: idle, requested, draining, at-drain-limit, ready-to-swap, aborted, refused,
+# or unreachable.
+agent_upgrade_state() {
+  local out rc=0
+  out="$(agent_verb upgrade status)" || rc=$?
+  if [ "$rc" = "2" ] || [ -z "$out" ]; then echo "unreachable"; return 0; fi
+  printf '%s\n' "$out" | head -n1 | tr -d '\r'
+}
+
+# The file a published name is kept under in this directory.
+local_path_of() {
+  case "$1" in
+    migratrix-install.sh) printf '%s' "$INSTALLER_PATH" ;;
+    *) printf '%s' "$REPO_ROOT/$1" ;;
+  esac
+}
+
+# fetch_release_files <published name>...: downloaded from the release address into a temporary folder, checked
+# against SHA256SUMS, then moved in. The compose file of the running install is kept for a rollback.
+fetch_release_files() {
+  local stage name want got dest proxy
+  # The runner has no shell environment: the install's own outgoing proxy, if it has one.
+  proxy="$(value_of "$ENV_FILE" MIGRATRIX_HTTPS_PROXY)"
+  if [ -n "$proxy" ] && [ -z "${HTTPS_PROXY:-}${https_proxy:-}" ]; then export HTTPS_PROXY="$proxy" https_proxy="$proxy"; fi
+  stage="$(mktemp -d "${TMPDIR:-/tmp}/migratrix-release.XXXXXX")"
+  if ! curl -fsSL "$RELEASE_BASE/SHA256SUMS" -o "$stage/SHA256SUMS"; then
+    echo "error: could not download $RELEASE_BASE/SHA256SUMS; nothing was changed." >&2
+    rm -rf "$stage"; return 1
+  fi
+  for name in "$@"; do
+    mkdir -p "$stage/$(dirname "$name")"
+    if ! curl -fsSL "$RELEASE_BASE/$name" -o "$stage/$name"; then
+      echo "error: could not download $RELEASE_BASE/$name; nothing was changed." >&2
+      rm -rf "$stage"; return 1
+    fi
+    want="$(awk -v n="$name" '$2 == n || $2 == "*" n { print $1 }' "$stage/SHA256SUMS" | head -n1)"
+    got="$(sha256_of "$stage/$name")"
+    if [ -z "$got" ] || [ -z "$want" ] || [ "$want" != "$got" ]; then
+      echo "error: $name does not match its published checksum (download damaged or changed); nothing was changed." >&2
+      rm -rf "$stage"; return 1
+    fi
+  done
+  for name in "$@"; do
+    dest="$(local_path_of "$name")"
+    if [ "$name" = "docker-compose.yml" ] && [ -f "$dest" ] && [ ! -f "$PREVIOUS_COMPOSE" ] && ! cmp -s "$dest" "$stage/$name"; then
+      cp "$dest" "$PREVIOUS_COMPOSE"
+    fi
+    mkdir -p "$(dirname "$dest")"
+    mv -f "$stage/$name" "$dest"
+  done
+  [ -f "$INSTALLER_PATH" ] && chmod +x "$INSTALLER_PATH"
+  rm -rf "$stage"
+  return 0
+}
+
+# --- --upgrade-schedule on|off: the runner of the Upgrade button and the update window --------------------------------
+schedule_kind() {
+  if [ "$(uname -s)" = "Darwin" ]; then echo launchd
+  elif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then echo systemd
+  else echo cron; fi
+}
+
+# fill_timer_template <template> <destination>: the placeholders of installer/upgrade-timer/ filled for this install.
+fill_timer_template() {
+  sed -e "s#@MIGRATRIX_DIR@#$REPO_ROOT#g" \
+      -e "s#@INSTALLER@#$INSTALLER_PATH#g" \
+      -e "s#@BASE_URL@#$RELEASE_BASE#g" \
+      -e "s#@LOG@#$UPGRADE_LOG#g" "$1" > "$2"
+}
+
+set_upgrade_schedule() { # set_upgrade_schedule on|off
+  local kind unit_dir user_flag owner
+  kind="$(schedule_kind)"
+  if [ "$1" = "on" ]; then
+    if [ ! -f "$TIMER_DIR/migratrix-upgrade.timer" ]; then
+      # Installed by a bootstrap of before the runner: its templates come from the release, checked.
+      fetch_release_files $TIMER_FILES || exit 1
+    fi
+    mkdir -p "$LOG_DIR"
+  fi
+  case "$kind" in
+    systemd)
+      if [ "$(id -u)" = "0" ]; then unit_dir="/etc/systemd/system"; user_flag=""
+      else unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"; user_flag="--user"; fi
+      if [ "$1" = "on" ]; then
+        mkdir -p "$unit_dir"
+        fill_timer_template "$TIMER_DIR/migratrix-upgrade.service" "$unit_dir/migratrix-upgrade.service"
+        fill_timer_template "$TIMER_DIR/migratrix-upgrade.timer" "$unit_dir/migratrix-upgrade.timer"
+        if [ -z "$user_flag" ]; then
+          # A system unit runs as the owner of .env, so the files it writes stay readable by that owner.
+          owner="$(stat -c %U "$ENV_FILE" 2>/dev/null || echo root)"
+          sed -i "s#^\[Service\]#[Service]\nUser=$owner#" "$unit_dir/migratrix-upgrade.service"
+        fi
+        systemctl $user_flag daemon-reload
+        systemctl $user_flag enable --now migratrix-upgrade.timer
+        if [ -n "$user_flag" ] && ! loginctl enable-linger "$(id -un)" >/dev/null 2>&1; then
+          echo "warning: the timer runs only while $(id -un) is logged in: 'loginctl enable-linger $(id -un)' (as root) lets it run always." >&2
+        fi
+        echo "Upgrade runner on: systemd timer migratrix-upgrade.timer ($unit_dir), every minute."
+      else
+        systemctl $user_flag disable --now migratrix-upgrade.timer >/dev/null 2>&1 || true
+        rm -f "$unit_dir/migratrix-upgrade.service" "$unit_dir/migratrix-upgrade.timer"
+        systemctl $user_flag daemon-reload >/dev/null 2>&1 || true
+        echo "Upgrade runner off: the systemd timer migratrix-upgrade.timer is removed."
+      fi ;;
+    launchd)
+      unit_dir="$HOME/Library/LaunchAgents"
+      launchctl unload "$unit_dir/com.migratrix.upgrade.plist" >/dev/null 2>&1 || true
+      if [ "$1" = "on" ]; then
+        mkdir -p "$unit_dir"
+        fill_timer_template "$TIMER_DIR/com.migratrix.upgrade.plist" "$unit_dir/com.migratrix.upgrade.plist"
+        launchctl load -w "$unit_dir/com.migratrix.upgrade.plist"
+        echo "Upgrade runner on: launchd job com.migratrix.upgrade ($unit_dir), every minute while you are logged in."
+      else
+        rm -f "$unit_dir/com.migratrix.upgrade.plist"
+        echo "Upgrade runner off: the launchd job com.migratrix.upgrade is removed."
+      fi ;;
+    cron)
+      command -v crontab >/dev/null 2>&1 || { echo "error: neither systemd nor cron is on this machine: the upgrade runner cannot be set up. Run --upgrade by hand." >&2; exit 1; }
+      local line=""
+      if [ "$1" = "on" ]; then
+        line="$(fill_timer_template "$TIMER_DIR/migratrix-upgrade.cron" /dev/stdout | grep -v '^#' | grep -v '^$')"
+      fi
+      { crontab -l 2>/dev/null | grep -v '# migratrix-upgrade$' || true; [ -n "$line" ] && printf '%s\n' "$line"; } | crontab -
+      if [ "$1" = "on" ]; then echo "Upgrade runner on: a crontab line of $(id -un), every minute."
+      else echo "Upgrade runner off: the crontab line is removed."; fi ;;
+  esac
+  set_env MIGRATRIX_UPGRADE_SCHEDULE "$1"
+  chmod 600 "$ENV_FILE"
+  if [ "$1" = "on" ]; then
+    echo "   It looks every minute whether someone pressed Upgrade in Settings > Agents, and every 15 minutes whether a"
+    echo "   new release is out (then it pulls it ahead, so an upgrade takes seconds). Whether it upgrades on its own is"
+    echo "   your choice in Settings > Agents > Updates: manual by default; automatic only in the window you set there."
+    echo "   Its log: $UPGRADE_LOG.   Off again: $INSTALLER_PATH --upgrade-schedule off"
+  fi
+}
+
+if [ -n "$UPGRADE_SCHEDULE" ]; then
+  case "$UPGRADE_SCHEDULE" in
+    on|off) : ;;
+    *) echo "error: --upgrade-schedule takes on or off" >&2; hint ;;
+  esac
+  if [ "$UPGRADE$UNATTENDED$REPLACE" != "000" ] || [ -n "$MODE$HOST$API_KEY$ORCHESTRATOR_URL$PROXY$CA_FILE$HTTPS_PORT_OPT$AGENT_PORT_OPT" ]; then
+    echo "error: --upgrade-schedule is used on its own (it changes nothing else of the install)" >&2; hint
+  fi
+  if [ -z "$(value_of "$ENV_FILE" MIGRATRIX_API_KEY)" ]; then
+    echo "error: there is no installed agent in $REPO_ROOT (no .env with a key): install it first." >&2; exit 1
+  fi
+  set_upgrade_schedule "$UPGRADE_SCHEDULE"
+  exit 0
+fi
+
+# --- --unattended: the runner's run ------------------------------------------------------------------------------------
+# Every minute: nothing to do unless the agent says someone pressed Upgrade (requested), an upgrade is under way, or
+# the release check is due. Then the released files are fetched (checked), and the fresh installer is run on.
+if [ "$UNATTENDED" = "1" ]; then
+  if [ "$UPGRADE" != "1" ]; then echo "error: --unattended goes with --upgrade" >&2; hint; fi
+  if [ "$PULL" != "1" ]; then echo "error: --unattended pulls the images; leave out --no-pull" >&2; hint; fi
+  # Docker down, or another upgrade run going on: nothing to do this time.
+  command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 || exit 0
+  take_upgrade_lock || exit 0
+  if [ "${MIGRATRIX_UPGRADE_REFRESHED:-}" != "1" ]; then
+    RUNNER_STATE="$(agent_upgrade_state)"
+    due=0
+    case "$RUNNER_STATE" in requested|draining|at-drain-limit|ready-to-swap) due=1 ;; esac
+    last="$(cat "$UPGRADE_STAMP" 2>/dev/null || echo 0)"
+    case "$last" in ""|*[!0-9]*) last=0 ;; esac
+    [ $(( $(date +%s) - last )) -ge "$RELEASE_CHECK_SECONDS" ] && due=1
+    [ "$due" = "1" ] || exit 0
+    mkdir -p "$LOG_DIR"
+    exec >>"$UPGRADE_LOG" 2>&1
+    echo ""
+    echo "=== $(date -u +%Y-%m-%dT%H:%M:%SZ) unattended upgrade run (agent: $RUNNER_STATE)"
+    date +%s > "$UPGRADE_STAMP"
+    # shellcheck disable=SC2086
+    fetch_release_files $RELEASE_FILES || exit 1
+    MIGRATRIX_UPGRADE_REFRESHED=1 exec /bin/bash "$INSTALLER_PATH" ${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}
+  fi
+fi
+
 # --- the released image versions --------------------------------------------
 # Read before anything is written: a set that is missing or not made of fixed tags stops the install.
-IMAGE_KEYS="AGENT_TAG RISK_TAG SQLGLOT_TAG JAVA_ANALYZER_TAG PYTHON_ANALYZER_TAG"
+IMAGE_KEYS="AGENT_TAG RISK_TAG SQL_ANALYSER_TAG JAVA_ANALYZER_TAG PYTHON_ANALYZER_TAG"
 if [ ! -f "$VERSIONS_FILE" ]; then
   echo "error: $VERSIONS_FILE (the released image versions) is missing. Run the install command again:" >&2
   echo "       curl -fsSL https://get.migratrix.com/install.sh | bash -s -- ..." >&2
@@ -185,6 +489,11 @@ if [ "$UPGRADE" = "1" ]; then
   if [ -z "$API_KEY" ] || [ -z "$MODE" ]; then
     echo "error: there is no installed agent in $REPO_ROOT to upgrade (no .env with a key and a mode)." >&2
     echo "       Run the installer without --upgrade to install one." >&2
+    exit 1
+  fi
+  if [ "$UNATTENDED" != "1" ] && ! take_upgrade_lock; then
+    echo "error: another upgrade of this install is running (process $(cat "$UPGRADE_LOCK/pid" 2>/dev/null || echo '?')):" >&2
+    echo "       wait for it, or follow it in $UPGRADE_LOG when it is the scheduled runner." >&2
     exit 1
   fi
 fi
@@ -244,7 +553,7 @@ case "$API_KEY" in
   *xxxx*|"<"*">"|mgx_xxx) echo "error: the API key is a placeholder; copy the real key from Settings → Agents in the Platform" >&2; exit 1 ;;
 esac
 case "$GITHUB_TOKEN" in
-  *xxxx*|"<"*">") echo "error: --github-token is a placeholder; leave it out to pull anonymously, or pass the token Migratrix gave you" >&2; exit 1 ;;
+  *xxxx*|"<"*">") echo "error: --github-token is a placeholder; leave it out (the installer gets the registry login from Migratrix with the agent key), or pass the token Migratrix gave you" >&2; exit 1 ;;
 esac
 
 # --- outgoing proxy -----------------------------------------------------------
@@ -287,7 +596,9 @@ if [ -n "$HTTPS_PROXY_VAL$HTTP_PROXY_VAL" ]; then
   esac
   # The other containers are reached by name, never through the proxy.
   merged=""
-  for name in $(printf '%s' "$NO_PROXY_VAL" | tr ',' ' ') localhost 127.0.0.1 risk-assessment sqlglot java-analyzer python-analyzer host.docker.internal; do
+  for name in $(printf '%s' "$NO_PROXY_VAL" | tr ',' ' ') localhost 127.0.0.1 risk-assessment mtx-sql-analyser java-analyzer python-analyzer host.docker.internal; do
+    # "sqlglot": the analyser's container name before mtx-sql-analyser, kept by a .env of an earlier install.
+    [ "$name" = "sqlglot" ] && continue
     case ",$merged," in *",$name,"*) : ;; *) merged="${merged:+$merged,}$name" ;; esac
   done
   NO_PROXY_VAL="$merged"
@@ -340,7 +651,7 @@ port_in_use() {
   (exec 3<>"/dev/tcp/127.0.0.1/$p") >/dev/null 2>&1
 }
 # Ports this installation's own proxy container already publishes (a re-run or an upgrade). "Own" is the
-# container Docker Compose started from THIS folder: a running migratrix-traefik of another installation folder
+# container Docker Compose started from THIS folder: a running mtx-traefik of another installation folder
 # holds its ports against this one (INST-3; the check used to exempt any container of that name, and the install
 # then failed later, at "docker compose up", on the container name). A container that does not say which folder
 # it belongs to is taken as this installation's, as before.
@@ -348,11 +659,11 @@ physical_dir() { (cd "$1" 2>/dev/null && pwd -P) || printf '%s' "$1"; }
 OWN_PORTS=""
 OTHER_INSTALL_DIR=""
 if [ "$DOCKER_UP" = "1" ]; then
-  traefik_dir="$(docker ps --filter 'name=^migratrix-traefik$' --format '{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null | head -n1 || true)"
+  traefik_dir="$(docker ps --filter 'name=^mtx-traefik$' --format '{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null | head -n1 || true)"
   if [ -n "$traefik_dir" ] && [ "$(physical_dir "$traefik_dir")" != "$(physical_dir "$REPO_ROOT")" ]; then
     OTHER_INSTALL_DIR="$traefik_dir"
   else
-    OWN_PORTS="$(docker ps --filter 'name=^migratrix-traefik$' --format '{{.Ports}}' 2>/dev/null || true)"
+    OWN_PORTS="$(docker ps --filter 'name=^mtx-traefik$' --format '{{.Ports}}' 2>/dev/null || true)"
   fi
 fi
 port_holder() { # best effort: who holds port $1
@@ -463,19 +774,6 @@ fi
 # .env holds the agent key: its owner only (SEC-06).
 ( umask 077; touch "$ENV_FILE" )
 chmod 600 "$ENV_FILE"
-set_env() {
-  local key="$1" val="$2" tmp
-  if grep -qE "^${key}=" "$ENV_FILE"; then
-    tmp="$(mktemp)"; grep -vE "^${key}=" "$ENV_FILE" > "$tmp"; mv "$tmp" "$ENV_FILE"
-  fi
-  printf '%s=%s\n' "$key" "$val" >> "$ENV_FILE"
-}
-unset_env() {
-  local key="$1" tmp
-  if grep -qE "^${key}=" "$ENV_FILE"; then
-    tmp="$(mktemp)"; grep -vE "^${key}=" "$ENV_FILE" > "$tmp" || true; cat "$tmp" > "$ENV_FILE"; rm -f "$tmp"
-  fi
-}
 set_env MIGRATRIX_MODE "$MODE"
 [ -n "$HTTPS_PORT_OPT" ] && set_env HTTPS_PORT "$HTTPS_PORT_OPT"
 [ -n "$AGENT_PORT_OPT" ] && set_env AGENT_PORT "$AGENT_PORT_OPT"
@@ -547,68 +845,312 @@ for key in $IMAGE_KEYS; do
     VERSIONS_CHANGED=1
     VERSION_SUMMARY="$VERSION_SUMMARY   $key=$new${old:+ (was $old)}
 "
-    set_env "$key" "$new"
+    if [ "$UPGRADE" = "1" ]; then
+      # Not into .env yet: the running containers keep their versions until the swap (design 4.2 step 5).
+      NEW_TAGS="${NEW_TAGS:-} $key=$new"
+    else
+      set_env "$key" "$new"
+    fi
   fi
+done
+# The analyser's tag before it had its own image name and the readers their own images; nothing reads it.
+unset_env SQLGLOT_TAG
+# The reader images of before engine packages, and the sqlglot reader (gone with code SQL lane AZ): their tags and
+# their compose profiles. Nothing reads them; the containers they started are removed by
+# `docker compose up --remove-orphans` (their services are gone).
+for key in READER_ORACLE_TAG READER_POSTGRESQL_TAG READER_BIGQUERY_TAG READER_CLICKHOUSE_TAG READER_TIDB_TAG READER_COCKROACHDB_TAG READER_SQLGLOT_TAG COMPOSE_PROFILES; do
+  unset_env "$key"
 done
 chmod 600 "$ENV_FILE"
 echo "Updated $ENV_FILE (MIGRATRIX_MODE=$MODE${HOST:+, AGENT_HOST=$HOST}; readable by its owner only)"
 echo "Image versions:"
 printf '%s' "$VERSION_SUMMARY"
+# The tags the images are pulled and checked with. An upgrade pulls with the new tags in a temporary env file
+# (design 4.2 step 1): .env, and so the running containers, keep the versions they run until the swap.
+TAGS_FILE="$ENV_FILE"
+if [ "$UPGRADE" = "1" ]; then
+  ( umask 077; cp "$ENV_FILE" "$UPGRADE_ENV" )
+  trap on_exit EXIT
+  for pair in ${NEW_TAGS:-}; do set_env "${pair%%=*}" "${pair#*=}" "$UPGRADE_ENV"; done
+  TAGS_FILE="$UPGRADE_ENV"
+  UPGRADE_TARGET="$(value_of "$UPGRADE_ENV" AGENT_TAG)"; UPGRADE_TARGET="${UPGRADE_TARGET#v}"
+  if [ "$UNATTENDED" = "1" ] && [ "$VERSIONS_CHANGED" != "1" ] && [ -z "$(value_of "$ENV_FILE" AGENT_TAG_PREVIOUS)" ]; then
+    echo "Nothing to upgrade: the released versions run already."
+    exit 0
+  fi
+  # A version that failed its start checks here is not tried again by the runner, unless someone pressed Upgrade.
+  if [ "$UNATTENDED" = "1" ] && [ "$(value_of "$ENV_FILE" MIGRATRIX_UPGRADE_FAILED)" = "$UPGRADE_TARGET" ] \
+     && [ "$(agent_upgrade_state)" != "requested" ]; then
+    echo "Not upgrading: $UPGRADE_TARGET failed its start checks on this machine before and was rolled back."
+    echo "   Press Upgrade in Settings > Agents, or run --upgrade by hand, to try it again."
+    exit 0
+  fi
+fi
 
-# --- registry login (only with a real token) ------------------------------
+# --- registry login and pull --------------------------------------------------
+# The private images are pulled with a registry login that never lands on this machine for good: no `docker login`,
+# and the login lives only in a throw-away Docker config folder (mode 700, removed right after the pulls and on exit).
+# Where the login comes from, first that applies:
+#   1. --github-token / MIGRATRIX_GITHUB_TOKEN (an override for self-hosted orchestrators, support and staff);
+#   2. Migratrix, for the agent API key, while the organisation's licence lets it (POST
+#      /api/agent-install/registry-credential; the key goes in the request body through stdin, never in argv);
+#   3. only when the orchestrator answers that it hands out no login (a self-hosted one): the login Docker already
+#      holds on this machine, or anonymous - the plain `docker compose pull` of before.
 # The registry the compose file pulls from (REGISTRY in .env, e.g. ghcr.io/migratrix/).
 REGISTRY_PREFIX="$(grep -E '^REGISTRY=' "$ENV_FILE" | tail -n1 | cut -d= -f2- || true)"
 REGISTRY_HOST="${REGISTRY_PREFIX%%/*}"
 [ -n "$REGISTRY_HOST" ] || REGISTRY_HOST="ghcr.io"
-# A login to the registry that Docker already holds on this machine (docker login done earlier).
-STORED_LOGIN=0
-DOCKER_CONFIG_FILE="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
-if [ -f "$DOCKER_CONFIG_FILE" ] && grep -q "\"$REGISTRY_HOST\"" "$DOCKER_CONFIG_FILE" 2>/dev/null; then
-  STORED_LOGIN=1
-fi
-if [ -n "$GITHUB_TOKEN" ]; then
-  command -v docker >/dev/null 2>&1 || { echo "error: --github-token given but docker is not installed" >&2; exit 1; }
-  if printf '%s' "$GITHUB_TOKEN" | docker login "$REGISTRY_HOST" -u "$GITHUB_USER" --password-stdin >/dev/null; then
-    echo "Logged in to $REGISTRY_HOST as $GITHUB_USER"
-  else
-    echo "error: $REGISTRY_HOST refused the registry token given with --github-token (expired or wrong?)." >&2
-    echo "       Run the installer again with a valid token, or without --github-token to pull anonymously." >&2
-    exit 1
-  fi
-elif [ "$STORED_LOGIN" = "1" ]; then
-  echo "No --github-token: the images are pulled with the $REGISTRY_HOST login already stored on this machine"
+REGISTRY_CREDENTIAL_ROUTE="/api/agent-install/registry-credential"
+# Released together with the images: the agent's version names the installer that pulls it.
+INSTALLER_VERSION="$(value_of "$VERSIONS_FILE" AGENT_TAG)"; INSTALLER_VERSION="${INSTALLER_VERSION:-unknown}"
+if [ "$UPGRADE" = "1" ]; then
+  NOTHING_DONE="Nothing changed (.env still names the versions that run)."
 else
-  echo "No --github-token: not logging in to $REGISTRY_HOST; the images are pulled anonymously"
+  NOTHING_DONE="Nothing was started."
 fi
 
-# --- pull the images ---------------------------------------------------------
+image_repo_of() {
+  case "$1" in
+    AGENT_TAG) echo mtx-agent ;;
+    RISK_TAG) echo mtx-risk-assessment ;;
+    SQL_ANALYSER_TAG) echo mtx-sql-analyser ;;
+    JAVA_ANALYZER_TAG) echo mtx-java-analyzer ;;
+    PYTHON_ANALYZER_TAG) echo mtx-python-analyzer ;;
+  esac
+}
+
+# json_field <name>: a string field of the JSON answer on stdin, empty when absent or null. Safe because the
+# orchestrator never hands out a value with a quote, a backslash or a line break in it.
+json_field() { sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n1; }
+json_number() { sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p" | head -n1; }
+
+# The Docker config folder of this run's pulls; removed by remove_pull_config and by on_exit.
+PULL_CONFIG=""
+remove_pull_config() {
+  if [ -n "${PULL_CONFIG:-}" ]; then rm -rf "$PULL_CONFIG"; fi
+  PULL_CONFIG=""
+}
+
+# write_pull_config <registry> <user> <password>: the throw-away config with that one login in it.
+write_pull_config() {
+  local auth
+  PULL_CONFIG="$(mktemp -d "${TMPDIR:-/tmp}/migratrix-pull.XXXXXX")"
+  chmod 700 "$PULL_CONFIG"
+  trap on_exit EXIT
+  auth="$(printf '%s:%s' "$2" "$3" | base64 | tr -d '\n')"
+  ( umask 077; printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$1" "$auth" > "$PULL_CONFIG/config.json" )
+  auth=""
+}
+
+# The Docker endpoint the pulls go to. A temporary config has no contexts (Docker Desktop's desktop-linux among
+# them), so the endpoint of the current context is resolved first and given as DOCKER_HOST.
+docker_endpoint() {
+  if [ -n "${DOCKER_HOST:-}" ]; then printf '%s' "$DOCKER_HOST"; return 0; fi
+  docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null | head -n1 || true
+}
+
+# pull_private_images: each private image with core `docker --config <throw-away> pull` (the compose plugin is not
+# found under a temporary DOCKER_CONFIG on a user-level Docker install), then Traefik, which is public, with the
+# normal config. `docker compose up` then finds every image on this machine.
+pull_private_images() {
+  local key image endpoint
+  endpoint="$(docker_endpoint)"
+  for key in $IMAGE_KEYS; do
+    image="${REGISTRY_PREFIX}$(image_repo_of "$key"):$(value_of "$TAGS_FILE" "$key")"
+    echo "Pulling $image"
+    if [ -n "$endpoint" ]; then
+      DOCKER_HOST="$endpoint" docker --config "$PULL_CONFIG" pull "$image" || return 1
+    else
+      docker --config "$PULL_CONFIG" pull "$image" || return 1
+    fi
+  done
+  return 0
+}
+
+pull_traefik() {
+  (cd "$REPO_ROOT" && docker compose --env-file "$TAGS_FILE" pull traefik)
+}
+
+# The CA list curl uses when an extra CA is configured: the system's list followed by the extra CA. Never --cacert
+# with the extra CA alone, which would replace the system list instead of adding to it.
+curl_ca_bundle() {
+  local system candidate bundle
+  [ -f "$EXTRA_CA" ] || return 0
+  system=""
+  for candidate in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/ca-bundle.pem /etc/ssl/cert.pem /usr/local/etc/openssl/cert.pem /opt/homebrew/etc/openssl@3/cert.pem; do
+    if [ -s "$candidate" ]; then system="$candidate"; break; fi
+  done
+  [ -n "$system" ] || return 0
+  bundle="$(mktemp "${TMPDIR:-/tmp}/migratrix-ca.XXXXXX")"
+  { cat "$system"; printf '\n'; cat "$EXTRA_CA"; printf '\n'; } > "$bundle"
+  printf '%s' "$bundle"
+}
+
+# registry_credential: asks the orchestrator for the registry login with the agent API key. Sets RC_STATUS (the HTTP
+# status, 000 when the orchestrator was not reached) and RC_BODY. Neither the key nor the answer is ever printed.
+registry_credential() {
+  local orch purpose os via_proxy skip_proxy bundle out
+  orch="${ORCHESTRATOR_URL:-$(value_of "$ENV_FILE" MIGRATRIX_ORCHESTRATOR_URL)}"
+  orch="${orch:-https://api.migratrix.com}"; RC_ORCH="${orch%/}"
+  if [ "$UPGRADE" != "1" ]; then purpose="install"
+  elif [ "$UNATTENDED" = "1" ]; then purpose="unattended-upgrade"
+  else purpose="upgrade"; fi
+  case "$(uname -s)" in Darwin) os="macos" ;; *) os="linux" ;; esac
+  # As fetch_release_files: the install's own outgoing proxy when the environment names none (the runner has none).
+  via_proxy="${HTTPS_PROXY:-${https_proxy:-$(value_of "$ENV_FILE" MIGRATRIX_HTTPS_PROXY)}}"
+  skip_proxy="${NO_PROXY:-${no_proxy:-$(value_of "$ENV_FILE" MIGRATRIX_NO_PROXY)}}"
+  bundle="$(curl_ca_bundle)"
+  out="$(printf '{"apiKey":"%s","purpose":"%s","installerVersion":"%s","os":"%s","registry":"%s"}' \
+           "$API_KEY" "$purpose" "$INSTALLER_VERSION" "$os" "$REGISTRY_HOST" \
+         | HTTPS_PROXY="$via_proxy" https_proxy="$via_proxy" NO_PROXY="$skip_proxy" no_proxy="$skip_proxy" \
+           curl -sS --max-time 30 ${bundle:+--cacert "$bundle"} -H 'Content-Type: application/json' \
+                --data-binary @- -w '\n%{http_code}' "$RC_ORCH$REGISTRY_CREDENTIAL_ROUTE" 2>/dev/null)" || true
+  [ -z "$bundle" ] || rm -f "$bundle"
+  RC_STATUS="$(printf '%s' "$out" | tail -n1 | tr -dc '0-9')"
+  [ -n "$RC_STATUS" ] || RC_STATUS="000"
+  RC_BODY="$(printf '%s' "$out" | sed '$d')"
+}
+
+# refuse_pull <message lines...>: the error, then what did not happen; exit 1 (an upgrade changed nothing).
+refuse_pull() {
+  echo "" >&2
+  local line
+  for line in "$@"; do echo "$line" >&2; done
+  echo "       $NOTHING_DONE" >&2
+  exit 1
+}
+
 DOCKER_DOWN=0
 if [ "$PULL" = "1" ]; then
   if [ "$DOCKER_UP" != "1" ]; then
     if [ "$UPGRADE" = "1" ]; then
       # Exit code 3, as for an install: prepared, not started (the table in the header).
       echo "" >&2
-      echo "⚠️  Prepared, NOT upgraded: Docker is not installed or not running, so the new images were not pulled and" >&2
-      echo "   the containers still run the versions they had. .env already names the new versions: start Docker and run" >&2
-      echo "       docker compose pull && docker compose up -d   in $REPO_ROOT" >&2
+      echo "⚠️  NOT upgraded: Docker is not installed or not running, so the new images were not pulled and nothing" >&2
+      echo "   changed (.env still names the versions that run). Start Docker and run the upgrade again." >&2
       exit 3
     fi
     DOCKER_DOWN=1
     echo "Docker is not installed or not running: no image was pulled."
-  elif ! (cd "$REPO_ROOT" && docker compose pull); then
-    echo "" >&2
-    echo "error: could not pull the Migratrix images from ${REGISTRY_PREFIX:-$REGISTRY_HOST}." >&2
-    if [ -z "$GITHUB_TOKEN" ] && [ "$STORED_LOGIN" = "1" ]; then
-      echo "       The registry refused the $REGISTRY_HOST login stored on this machine, or the images do not exist there." >&2
-      echo "       If Migratrix gave you a registry token, run the installer again with --github-token <token>." >&2
-    elif [ -z "$GITHUB_TOKEN" ]; then
-      echo "       The registry refused anonymous access. If Migratrix gave you a registry token, run the installer" >&2
-      echo "       again with --github-token <token>; otherwise contact Migratrix support." >&2
+  else
+    LOGIN_FROM=""
+    if [ -n "$GITHUB_TOKEN" ]; then
+      write_pull_config "$REGISTRY_HOST" "$GITHUB_USER" "$GITHUB_TOKEN"
+      LOGIN_FROM="token"
+      echo "Registry login for this download: the token given with --github-token (not stored on this machine)."
     else
-      echo "       The registry refused the token given with --github-token, or the images do not exist there." >&2
+      registry_credential
+      RC_CODE="$(printf '%s' "$RC_BODY" | json_field code)"
+      case "$RC_STATUS" in
+        200)
+          rc_registry="$(printf '%s' "$RC_BODY" | json_field registry)"
+          rc_prefix="$(printf '%s' "$RC_BODY" | json_field imagePrefix)"
+          rc_user="$(printf '%s' "$RC_BODY" | json_field username)"
+          rc_pass="$(printf '%s' "$RC_BODY" | json_field password)"
+          rc_notice="$(printf '%s' "$RC_BODY" | json_field notice)"
+          RC_BODY=""
+          if [ -z "$rc_registry" ] || [ -z "$rc_user" ] || [ -z "$rc_pass" ]; then
+            rc_pass=""
+            refuse_pull "error: $RC_ORCH answered without a usable registry login. Try again in a few minutes; if it repeats, contact Migratrix support."
+          fi
+          # Where the images are is the orchestrator's to say: a new prefix is written to .env (and the upgrade's
+          # tag file) before the pull, so the containers start from the same images.
+          if [ -n "$rc_prefix" ] && [ "$rc_prefix" != "$REGISTRY_PREFIX" ]; then
+            set_env REGISTRY "$rc_prefix"
+            [ "$TAGS_FILE" = "$ENV_FILE" ] || set_env REGISTRY "$rc_prefix" "$TAGS_FILE"
+            chmod 600 "$ENV_FILE"
+            REGISTRY_PREFIX="$rc_prefix"
+            echo "Image registry set to $REGISTRY_PREFIX (as Migratrix names it)"
+          fi
+          REGISTRY_HOST="$rc_registry"
+          write_pull_config "$REGISTRY_HOST" "$rc_user" "$rc_pass"
+          rc_pass=""; rc_user=""
+          LOGIN_FROM="migratrix"
+          echo "Registry login for this download received from Migratrix (not stored on this machine)."
+          [ -z "$rc_notice" ] || echo "Notice: $rc_notice"
+          ;;
+        401)
+          refuse_pull "error: Migratrix did not accept the agent API key for downloading the images. Copy the key again from Settings → Agents (Agent API key), or generate a new one there, and run the command again."
+          ;;
+        403)
+          rc_message="$(printf '%s' "$RC_BODY" | json_field message)"
+          rc_message="${rc_message%.}"
+          [ -n "$rc_message" ] || rc_message="Your organisation cannot download the images now"
+          refuse_pull "error: $rc_message. The agent's images cannot be downloaded until it is resolved; contact your Migratrix account manager."
+          ;;
+        429)
+          rc_wait="$(printf '%s' "$RC_BODY" | json_number retryAfterSeconds)"
+          rc_wait="${rc_wait:-600}"
+          refuse_pull "error: too many attempts from this address; wait $(( (rc_wait + 59) / 60 )) minutes and run the command again."
+          ;;
+        503)
+          if [ "$RC_CODE" != "NOT_CONFIGURED" ]; then
+            rc_message="$(printf '%s' "$RC_BODY" | json_field message)"
+            refuse_pull "error: ${rc_message:-Migratrix could not hand out the registry login just now. Try again in a few minutes.}"
+          fi
+          echo "This Migratrix server does not hand out a registry login."
+          ;;
+        000)
+          refuse_pull "error: could not reach $RC_ORCH to get the registry login (behind a proxy? use --proxy)."
+          ;;
+        *)
+          refuse_pull "error: $RC_ORCH answered HTTP $RC_STATUS when asked for the registry login. Try again in a few minutes; if it repeats, contact Migratrix support."
+          ;;
+      esac
+      RC_BODY=""
     fi
+
+    if [ -n "$LOGIN_FROM" ]; then
+      if ! pull_private_images; then
+        remove_pull_config
+        if [ "$LOGIN_FROM" = "token" ]; then
+          refuse_pull "error: $REGISTRY_HOST refused the token given with --github-token (expired or wrong?), or the images do not exist there." \
+                      "       Run the command again with a valid token, or without --github-token to get the login from Migratrix."
+        fi
+        refuse_pull "error: $REGISTRY_HOST refused the registry login Migratrix gave (it may be being renewed). Try again in a few minutes; if it repeats, contact Migratrix support."
+      fi
+      remove_pull_config
+      if ! pull_traefik; then
+        refuse_pull "error: could not pull the Traefik image (traefik) from Docker Hub. Check this machine's access to it, and run the command again."
+      fi
+    else
+      # A self-hosted orchestrator: the login Docker already holds on this machine, or anonymous, as before.
+      STORED_LOGIN=0
+      DOCKER_CONFIG_FILE="${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+      if [ -f "$DOCKER_CONFIG_FILE" ] && grep -q "\"$REGISTRY_HOST\"" "$DOCKER_CONFIG_FILE" 2>/dev/null; then
+        STORED_LOGIN=1
+        echo "The images are pulled with the $REGISTRY_HOST login already stored on this machine."
+      else
+        echo "The images are pulled from $REGISTRY_HOST anonymously."
+      fi
+      if ! (cd "$REPO_ROOT" && docker compose --env-file "$TAGS_FILE" pull); then
+        if [ "$STORED_LOGIN" = "1" ]; then
+          refuse_pull "error: could not pull the Migratrix images from ${REGISTRY_PREFIX:-$REGISTRY_HOST}: the registry refused the login stored on this machine, or the images do not exist there." \
+                      "       If Migratrix gave you a registry token, set MIGRATRIX_GITHUB_TOKEN and run the command again."
+        fi
+        refuse_pull "error: could not pull the Migratrix images from ${REGISTRY_PREFIX:-$REGISTRY_HOST}: the registry refused anonymous access." \
+                    "       If Migratrix gave you a registry token, set MIGRATRIX_GITHUB_TOKEN and run the command again."
+      fi
+    fi
+  fi
+fi
+
+# --- the engine packages' key: checked before anything starts ---------------------
+# The analyser image carries the public key the engine packages are signed with; the packages themselves are not in
+# the image (the agent downloads them on demand into mtx-engine-packages, empty at install), so only the trust key is
+# checked here (packages verify --key-only): present, and a key. Each package is verified when the agent writes it and
+# again when the analyser loads it.
+ANALYSER_IMAGE="${REGISTRY_PREFIX}mtx-sql-analyser:$(value_of "$TAGS_FILE" SQL_ANALYSER_TAG)"
+if [ "$DOCKER_UP" = "1" ] && docker image inspect "$ANALYSER_IMAGE" >/dev/null 2>&1; then
+  if ! docker run --rm --network none --entrypoint /app/analyser/Migratrix.SqlAnalyser "$ANALYSER_IMAGE" packages verify --key-only; then
+    echo "" >&2
+    echo "error: $ANALYSER_IMAGE failed its engine-package key check (see above): its trust key is missing or unreadable." >&2
+    echo "       The image is not the one Migratrix built, or it was changed. Nothing was started." >&2
+    echo "       Pull it again; if it repeats, contact Migratrix support." >&2
     exit 1
   fi
+elif [ "$DOCKER_UP" = "1" ]; then
+  echo "warning: $ANALYSER_IMAGE is not on this machine, so its engine-package key was not checked; the analyser checks it when it starts." >&2
 fi
 
 # --- extra CA: the list the containers read --------------------------------------
@@ -616,7 +1158,7 @@ fi
 # image's own list followed by the extra CA. Rebuilt on every run (a new image may carry a newer list).
 CA_NOTE=""
 if [ -f "$EXTRA_CA" ]; then
-  AGENT_IMAGE="${REGISTRY_PREFIX}migratrix-agent:$(value_of "$ENV_FILE" AGENT_TAG)"
+  AGENT_IMAGE="${REGISTRY_PREFIX}mtx-agent:$(value_of "$TAGS_FILE" AGENT_TAG)"
   tmp_bundle="$(mktemp)"
   if [ "$DOCKER_UP" = "1" ] && docker image inspect "$AGENT_IMAGE" >/dev/null 2>&1 \
      && docker run --rm --network none --entrypoint cat "$AGENT_IMAGE" /etc/ssl/certs/ca-certificates.crt > "$tmp_bundle" 2>/dev/null \
@@ -635,29 +1177,285 @@ if [ -f "$EXTRA_CA" ]; then
   rm -f "$tmp_bundle"
 fi
 
-# --- upgrade: restart on the new images ---------------------------------------
+# --- upgrade: prefetch, drain, swap, health wait, rollback (PD-9a design 4.2-4.3) -----------------------------------
+# (image_repo_of is defined with the pull, above.)
+
+has_previous_tags() {
+  local key
+  for key in $IMAGE_KEYS; do [ -n "$(value_of "$ENV_FILE" "${key}_PREVIOUS")" ] && return 0; done
+  return 1
+}
+
+# Every container on the versions .env names. Traefik and the Risk Assessment API restart plainly in the same step
+# (O-U12); the agent waits for a healthy analyser (depends_on), so the new analyser is up before the new agent.
+compose_up() {
+  (cd "$REPO_ROOT" && docker compose up -d --remove-orphans)
+}
+
+# Step 5: the versions that run are kept as <KEY>_PREVIOUS, the new ones written, the containers recreated.
+swap_to_new() {
+  local pair key old
+  for pair in ${NEW_TAGS:-}; do
+    key="${pair%%=*}"
+    old="$(value_of "$ENV_FILE" "$key")"
+    [ -n "$old" ] && set_env "${key}_PREVIOUS" "$old"
+    set_env "$key" "${pair#*=}"
+  done
+  chmod 600 "$ENV_FILE"
+  compose_up
+}
+
+# Step 6: health_wait <version>; 0 once the agent answers `active` (crash recovery ran, engines synced, analyser
+# contract, registered). 5 minutes; 15 when only the orchestrator is missing (O-U7), and it says so.
+# HEALTH_FAILING holds what was still missing. With "previous" second (a rollback): a previous version from before the
+# drain has no health verb, so its container running for 2 minutes is taken as started.
+health_wait() {
+  local want="$1" previous="${2:-}" limit=300 waited=0 out rc others active said=0
+  HEALTH_FAILING="no answer"
+  while [ "$waited" -lt "$limit" ]; do
+    rc=0; out="$(agent_verb upgrade health)" || rc=$?
+    if [ "$rc" = "0" ]; then
+      active="$(printf '%s\n' "$out" | head -n1 | tr -d '\r' | sed -n 's/^active //p')"; active="${active#v}"
+      case "$active" in "$want"|"$want".*|"$want"-*|"$want"+*) return 0 ;; esac
+      # A build tagged with its commit has no version to compare; any other difference is said, not fatal: the
+      # container runs the image the tag names.
+      printf '%s' "$want" | grep -Eq '^[0-9a-f]{40}$' \
+        || echo "warning: the agent reports version '${active:-?}' and its image tag is $want; taken as started." >&2
+      return 0
+    fi
+    if [ "$rc" = "2" ]; then
+      HEALTH_FAILING="the agent is not up yet"
+      if [ "$previous" = "previous" ] && [ "$waited" -ge 120 ] \
+         && [ "$(docker inspect -f '{{.State.Running}}' "$AGENT_CONTAINER" 2>/dev/null)" = "true" ]; then
+        echo "   The previous agent runs (a version without the health check: taken as started)." >&2
+        return 0
+      fi
+    else
+      HEALTH_FAILING="$(printf '%s\n' "$out" | sed -n 's/^- //p' | tr '\n' ';' | sed 's/;$//; s/;/; /g')"
+      others="$(printf '%s\n' "$out" | grep '^- ' | grep -v '^- registered:' || true)"
+      if [ "$said" = "0" ] && [ -z "$others" ] && printf '%s\n' "$out" | grep -q '^- registered:'; then
+        said=1; limit=900
+        echo "   The new agent is up but has not reached the orchestrator yet: waiting up to 15 minutes before rolling back."
+      fi
+    fi
+    sleep 5; waited=$((waited + 5))
+  done
+  return 1
+}
+
+# Step 7: the previous tags leave .env, their images leave the machine. Engine versions only the previous lock used
+# are deleted by the new agent's own cleanup.
+finish_upgrade() {
+  local key prev cur
+  for key in $IMAGE_KEYS; do
+    prev="$(value_of "$ENV_FILE" "${key}_PREVIOUS")"
+    [ -n "$prev" ] || continue
+    unset_env "${key}_PREVIOUS"
+    cur="$(value_of "$ENV_FILE" "$key")"
+    if [ "$prev" != "$cur" ]; then
+      docker image rm "${REGISTRY_PREFIX}$(image_repo_of "$key"):$prev" >/dev/null 2>&1 || true
+    fi
+  done
+  unset_env MIGRATRIX_UPGRADE_FAILED
+  rm -f "$PREVIOUS_COMPOSE"
+  chmod 600 "$ENV_FILE"
+}
+
+# Design 4.3: the previous versions back (their images are still here: no registry needed), then their health.
+roll_back() { # roll_back <why the new version failed>
+  local why="$1" key prev previous_agent
+  echo "" >&2
+  echo "The new version did not pass its start checks: $why" >&2
+  echo "Rolling back to the previous versions..." >&2
+  for key in $IMAGE_KEYS; do
+    prev="$(value_of "$ENV_FILE" "${key}_PREVIOUS")"
+    [ -n "$prev" ] && set_env "$key" "$prev"
+  done
+  [ -f "$PREVIOUS_COMPOSE" ] && cp "$PREVIOUS_COMPOSE" "$REPO_ROOT/docker-compose.yml"
+  set_env MIGRATRIX_UPGRADE_FAILED "$UPGRADE_TARGET"
+  chmod 600 "$ENV_FILE"
+  previous_agent="$(value_of "$ENV_FILE" AGENT_TAG)"; previous_agent="${previous_agent#v}"
+  if compose_up && health_wait "$previous_agent" previous; then
+    for key in $IMAGE_KEYS; do unset_env "${key}_PREVIOUS"; done
+    rm -f "$PREVIOUS_COMPOSE"
+    chmod 600 "$ENV_FILE"
+    echo "" >&2
+    echo "❌ The upgrade to $UPGRADE_TARGET failed and was rolled back: $why" >&2
+    echo "   The previous version $previous_agent runs again and takes up the waiting work. The scheduled runner does not" >&2
+    echo "   try $UPGRADE_TARGET again; press Upgrade in Settings > Agents or run --upgrade to try it once more." >&2
+    echo "   docker compose logs agent   in $REPO_ROOT shows why the new agent did not start." >&2
+    exit 5
+  fi
+  echo "" >&2
+  echo "❌ The upgrade to $UPGRADE_TARGET failed ($why), and the rollback failed too ($HEALTH_FAILING)." >&2
+  echo "   The agent's work waits in the queue until an agent runs. The containers of this installation now:" >&2
+  (cd "$REPO_ROOT" && docker compose ps --all --format 'table {{.Name}}\t{{.Status}}' >&2) || true
+  echo "   docker compose logs agent   in $REPO_ROOT shows why; contact Migratrix support with it." >&2
+  exit 6
+}
+
+swap_failed() {
+  roll_back "the containers could not be started on the new versions (see the message above)"
+}
+
 if [ "$UPGRADE" = "1" ]; then
   if [ "$PULL" = "0" ]; then
+    # --no-pull keeps its meaning: .env names the new versions, nothing is pulled or restarted (and nothing drained).
+    for pair in ${NEW_TAGS:-}; do set_env "${pair%%=*}" "${pair#*=}"; done
+    chmod 600 "$ENV_FILE"
     echo ""
     echo "✅ .env names the released versions (--no-pull: nothing was pulled or restarted). To move the containers to them:"
     echo "   cd \"$REPO_ROOT\""
-    echo "   docker compose pull && docker compose up -d"
+    echo "   scripts/migratrix-install.sh --upgrade"
+    echo "   (It gets the registry login from Migratrix, pulls the images, and lets the agent finish its work first.)"
     exit 0
   fi
-  if ! (cd "$REPO_ROOT" && docker compose up -d --remove-orphans); then
-    echo "error: the new images were pulled but the containers could not be restarted; see the message above." >&2
-    echo "       Run   docker compose up -d   in $REPO_ROOT   once it is solved." >&2
-    echo "       Nothing was removed. The containers of this installation now:" >&2
-    (cd "$REPO_ROOT" && docker compose ps --all --format 'table {{.Name}}\t{{.Status}}' >&2) || true
-    echo "       docker compose down   in $REPO_ROOT   stops them." >&2
-    exit 1
-  fi
-  echo ""
-  if [ "$VERSIONS_CHANGED" = "1" ]; then
-    echo "✅ Upgraded. The agent restarts and reconnects by itself; Settings → Agents on the Platform shows its version."
-  else
+
+  if [ "$VERSIONS_CHANGED" != "1" ]; then
+    if has_previous_tags; then
+      # An upgrade stopped after its swap (the machine or this command was stopped): finished here.
+      echo "An upgrade to $UPGRADE_TARGET was swapped but not finished: checking the agent..."
+      health_wait "$UPGRADE_TARGET" || roll_back "$HEALTH_FAILING"
+      finish_upgrade
+      echo "✅ Upgraded to $UPGRADE_TARGET; the previous images are removed."
+      exit 0
+    fi
+    echo ""
     echo "✅ Already on the released versions; nothing to upgrade."
+    exit 0
   fi
+
+  AGENT_CHANGED=0
+  case " ${NEW_TAGS:-} " in *" AGENT_TAG="*) AGENT_CHANGED=1 ;; esac
+  AGENT_STATE="$(agent_upgrade_state)"
+  AGENT_RUNNING=0
+  docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$AGENT_CONTAINER" && AGENT_RUNNING=1
+
+  if [ "$AGENT_CHANGED" = "1" ] && [ "$AGENT_STATE" != "unreachable" ]; then
+    # --- 2. prefetch: the new image's lock to the running agent, which fetches its engines ahead (not fatal) ----
+    NEW_AGENT_IMAGE="${REGISTRY_PREFIX}mtx-agent:$(value_of "$UPGRADE_ENV" AGENT_TAG)"
+    echo ""
+    echo "Fetching the engines of $UPGRADE_TARGET ahead; the agent keeps working meanwhile..."
+    LOCK_JSON="$(docker run --rm --network none --entrypoint cat "$NEW_AGENT_IMAGE" "$AGENT_LOCK_IN_IMAGE" 2>/dev/null || true)"
+    if [ -n "$LOCK_JSON" ] && agent_has_verbs; then
+      rc=0
+      out="$(printf '%s' "$LOCK_JSON" | docker exec -i "$AGENT_CONTAINER" "$AGENT_CLI" engines prefetch \
+               --target "$UPGRADE_TARGET" --images-ready --lock - 2>&1)" || rc=$?
+      printf '%s\n' "$out" | sed 's/^/   /'
+    else
+      echo "   The new image's engines lock could not be read: the new agent fetches its engines when it starts (slower)."
+    fi
+
+    # --- 3. begin: the orchestrator grants it (window, idle, one at a time) ---------------------------------------
+    case "$AGENT_STATE" in
+      draining|at-drain-limit|ready-to-swap)
+        echo "An upgrade is already under way on the agent ($AGENT_STATE): following it." ;;
+      *)
+        if [ "$UNATTENDED" = "1" ]; then
+          # A start someone asked for with the Upgrade button is a manual upgrade; otherwise the customer's window.
+          if [ "$AGENT_STATE" = "requested" ]; then TRIGGER="platform"; else TRIGGER="automatic"; fi
+        else
+          TRIGGER="command-line"
+        fi
+        rc=0; out="$(agent_verb upgrade begin --target "$UPGRADE_TARGET" --trigger "$TRIGGER")" || rc=$?
+        if [ "$rc" != "0" ]; then
+          code="$(printf '%s\n' "$out" | sed -n '2p' | tr -d '\r')"
+          why="$(printf '%s\n' "$out" | sed -n '3,$p' | tr -d '\r')"
+          echo ""
+          if [ "$rc" = "2" ]; then
+            echo "Upgrade not started: the agent stopped answering. Nothing changed; run the upgrade again."
+          else
+            echo "Upgrade not started: ${code:-refused}${why:+ - $why}"
+            echo "   Nothing changed. The new images are pulled, so the next try takes seconds."
+            case "$code" in
+              MANUAL_MODE) echo "   This agent upgrades only when someone asks: Upgrade in Settings > Agents, or --upgrade." ;;
+              OUTSIDE_WINDOW|NOT_IDLE) echo "   The scheduled runner tries again; Settings > Agents > Updates holds the window." ;;
+            esac
+          fi
+          exit 0
+        fi
+        echo ""
+        echo "Upgrade to $UPGRADE_TARGET granted: the agent takes no new work and finishes what runs ($(printf '%s\n' "$out" | sed -n '2p'))."
+        if [ "$UNATTENDED" != "1" ]; then
+          echo "   Stopping this command does not stop the drain: cancel it in Settings > Agents on the Platform."
+        fi ;;
+    esac
+
+    # --- 4. wait for the drain ------------------------------------------------------------------------------------
+    LAST_STATUS=""; LIMIT_SAID=0; LOST=0
+    while :; do
+      rc=0; out="$(agent_verb upgrade status)" || rc=$?
+      state="$(printf '%s\n' "$out" | head -n1 | tr -d '\r')"
+      if [ "$rc" = "2" ] || [ "$state" = "unreachable" ]; then
+        LOST=$((LOST + 5))
+        if [ "$LOST" -ge 180 ]; then
+          echo "Upgrade postponed: the agent stopped during the drain. Docker starts it again on the version it had, and it"
+          echo "   recovers what it was doing as after any restart. Nothing changed; run the upgrade again."
+          exit 0
+        fi
+        sleep 5; continue
+      fi
+      LOST=0
+      if [ "$out" != "$LAST_STATUS" ]; then printf '%s\n' "$out" | sed 's/^/   /'; LAST_STATUS="$out"; fi
+      case "$state" in
+        ready-to-swap) break ;;
+        at-drain-limit)
+          if [ "$LIMIT_SAID" = "0" ]; then
+            LIMIT_SAID=1
+            echo "The drain limit is reached and work that is never cut still runs (listed above). Nothing is cut without a"
+            echo "   person: in Settings > Agents on the Platform choose wait longer, cancel, or force (after seeing what would"
+            echo "   be cut). This command waits for that choice."
+          fi ;;
+        aborted|idle|refused)
+          echo "Upgrade postponed${out:+: $(printf '%s\n' "$out" | sed -n '2p' | tr -d '\r')}."
+          echo "   Nothing changed; the agent takes up its work again on the version it runs."
+          exit 0 ;;
+      esac
+      sleep 5
+    done
+
+    # --- 5. swap, 6. health wait, 7. finish ----------------------------------------------------------------------
+    echo ""
+    echo "Drained. Swapping to the new versions..."
+    swap_to_new || swap_failed
+    echo "Waiting for the new agent to pass its start checks..."
+    health_wait "$UPGRADE_TARGET" || roll_back "$HEALTH_FAILING"
+    finish_upgrade
+    echo ""
+    echo "✅ Upgraded to $UPGRADE_TARGET. The agent took up the work that waited; the previous images are removed."
+    echo "   Settings → Agents on the Platform shows its version.   docker compose logs -f agent   shows it working."
+    exit 0
+  fi
+
+  if [ "$AGENT_CHANGED" = "1" ] && [ "$UNATTENDED" = "1" ]; then
+    # The runner never restarts an agent that cannot drain: a database change is never cut without a person.
+    if [ "$AGENT_RUNNING" = "1" ]; then
+      echo "Not upgrading: the running agent is of a version that cannot finish its work before an upgrade."
+      echo "   Run --upgrade by hand once; from then on the Upgrade button and the update window work."
+    else
+      echo "Not upgrading: no agent runs here. Start it (docker compose up -d), or run --upgrade by hand."
+    fi
+    exit 0
+  fi
+
+  if [ "$AGENT_CHANGED" = "1" ]; then
+    if [ "$AGENT_RUNNING" = "1" ]; then
+      echo "warning: the running agent is of a version without the upgrade drain: it is restarted now, as by earlier"
+      echo "         upgrades. What it was doing is recovered by the new agent as after any restart."
+    else
+      echo "No agent runs: the new versions are started."
+    fi
+  fi
+  swap_to_new || swap_failed
+  # The agent's own image changed, or the services beside it: the agent answers again before the upgrade is done.
+  WAIT_FOR="$(value_of "$ENV_FILE" AGENT_TAG)"; WAIT_FOR="${WAIT_FOR#v}"
+  if [ "$AGENT_CHANGED" = "1" ] || agent_has_verbs; then
+    echo "Waiting for the agent to pass its start checks..."
+    health_wait "$WAIT_FOR" || roll_back "$HEALTH_FAILING"
+  fi
+  finish_upgrade
+  echo ""
+  echo "✅ Upgraded. Settings → Agents on the Platform shows the agent's version; the previous images are removed."
   echo "   docker compose logs -f agent   shows the agent starting."
   exit 0
 fi
@@ -669,9 +1467,8 @@ if [ "$DOCKER_DOWN" = "1" ]; then
 
 ⚠️  Prepared, NOT started (mode: $MODE): Docker is not installed or not running on this machine.
    The settings are in $ENV_FILE, but no image was pulled and no container runs.
-   Start Docker (or install it: https://docs.docker.com/get-docker/), then:
-   cd "$REPO_ROOT"
-   docker compose pull && docker compose up -d
+   Start Docker (or install it: https://docs.docker.com/get-docker/), then run the same command again:
+   it gets the registry login from Migratrix, pulls the images and starts the agent.
 EOF
   [ -n "$CA_NOTE" ] && echo "   $CA_NOTE" >&2
   echo "   (To prepare the files on purpose without Docker, run the installer with --no-pull: it then ends with exit code 0.)" >&2

@@ -6,8 +6,9 @@
 .DESCRIPTION
   Downloads the compose file, the .env template, the released image versions and
   the real installer into a working directory, then hands off to the installer. The installer pulls the
-  container images (ghcr.io): anonymously, or with -GithubToken when Migratrix gave
-  you a registry token.
+  container images (ghcr.io) with a registry login it fetches from Migratrix with the
+  agent API key, while the organisation's licence is active; nothing is stored on the
+  machine. -GithubToken remains an override.
 
 .EXAMPLE
   # Because args must pass through iex, create a scriptblock from the download:
@@ -201,6 +202,14 @@ try {
 
     # --- checked: now, and only now, into the working directory -------------------
     New-Item -ItemType Directory -Force -Path (Join-Path $WorkDir 'scripts') | Out-Null
+    # An upgrade keeps the compose file the containers run on until the new versions are healthy: the installer's
+    # rollback puts it back (PD-9b U-3). Kept once: an upgrade that was postponed keeps the one that still runs.
+    $runningCompose = Join-Path $WorkDir 'docker-compose.yml'
+    $previousCompose = Join-Path $WorkDir 'docker-compose.previous.yml'
+    if ($Upgrade -and (Test-Path $runningCompose) -and -not (Test-Path $previousCompose) -and
+        (Get-FileHash $runningCompose).Hash -ne (Get-FileHash (Join-Path $Stage 'docker-compose.yml')).Hash) {
+        Copy-Item -Force $runningCompose $previousCompose
+    }
     foreach ($file in $staged) {
         Move-Item -Force -Path (Join-Path $Stage $file) -Destination (Join-Path $WorkDir $file)
     }

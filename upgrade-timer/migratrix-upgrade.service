@@ -1,0 +1,19 @@
+# The Migratrix agent's upgrade runner (PD-9b U-3), one run. Started every minute by migratrix-upgrade.timer.
+# Installed by:  migratrix-install.sh --upgrade-schedule on     Removed by:  --upgrade-schedule off
+#
+# A run does nothing unless someone pressed Upgrade in Settings > Agents, an upgrade is under way, or the 15-minute
+# release check is due. Whether the agent upgrades on its own is the customer's choice in Settings > Agents >
+# Updates (manual by default). The run's output goes to @LOG@.
+[Unit]
+Description=Migratrix agent upgrade runner
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=@MIGRATRIX_DIR@
+Environment=MIGRATRIX_DIR=@MIGRATRIX_DIR@
+Environment=MIGRATRIX_BASE_URL=@BASE_URL@
+ExecStart=/bin/bash "@INSTALLER@" --upgrade --unattended
+# A drain may wait for a database change to finish; the runner is never killed for taking long.
+TimeoutStartSec=infinity

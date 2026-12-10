@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  The Migratrix agent's upgrade runner on macOS (PD-9b U-3): a launchd job of the user who installed the agent,
+  every minute while that user is logged in (Docker Desktop runs then too).
+  Installed by migratrix-install.sh with the option upgrade-schedule on; removed with upgrade-schedule off.
+  A run does nothing unless someone pressed Upgrade in Settings > Agents, an upgrade is under way, or the 15-minute
+  release check is due. Its output goes to @LOG@.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.migratrix.upgrade</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>@INSTALLER@</string>
+    <string>--upgrade</string>
+    <string>--unattended</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>@MIGRATRIX_DIR@</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>MIGRATRIX_DIR</key>
+    <string>@MIGRATRIX_DIR@</string>
+    <key>MIGRATRIX_BASE_URL</key>
+    <string>@BASE_URL@</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>60</integer>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>StandardOutPath</key>
+  <string>/dev/null</string>
+  <key>StandardErrorPath</key>
+  <string>/dev/null</string>
+</dict>
+</plist>
