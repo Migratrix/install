@@ -41,7 +41,7 @@ services:
       - risk-assessment
 
   agent:
-    image: ${REGISTRY:-}mgx-agent:${AGENT_TAG:-1.0.1}
+    image: ${REGISTRY:-}mgx-agent:${AGENT_TAG:-1.0.2}
     # One agent, always: the fixed name is what keeps an upgrade from running two side by side. An upgrade
     # (migratrix-install --upgrade, or the Upgrade button through the runner of --upgrade-schedule on) lets this
     # agent finish its work first (drain), then recreates it on the new tag; .env keeps the tags that ran before as
