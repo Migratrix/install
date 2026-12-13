@@ -41,10 +41,10 @@
   the installer again with -Replace, or regenerate the key in Settings > Agents. -Replace makes this
   installation take over from the one that is connected, once (MIGRATRIX_AGENT_REPLACE in .env).
 
-  SQL engines: the SQL analyser (mgx-sql-analyser) always runs. Nothing is chosen at install:
+  SQL engines: the SQL analyser (mtx-sql-analyser) always runs. Nothing is chosen at install:
   the parser of an engine the analyser does not read itself (Oracle, PostgreSQL, BigQuery, ...) is a signed engine
   package that the agent downloads when the engine is picked in a connection form, into the volume
-  mgx-engine-packages (ENGINE-DELIVERY-DESIGN). The agent reaches the registry through the proxy above, if any.
+  mtx-engine-packages (ENGINE-DELIVERY-DESIGN). The agent reaches the registry through the proxy above, if any.
 
   Exit codes: 0 done (with -Upgrade also: nothing to upgrade, or the upgrade was refused or postponed - the reason
   is printed and nothing changed); 1 an error (the message says which); 3 the files are prepared but Docker is not
@@ -236,7 +236,7 @@ function Get-PortHolder([int]$Port, [bool]$DockerUp) {
     return ""
 }
 
-# The folder of ANOTHER installation that a running mgx-traefik belongs to, read from the container's labels
+# The folder of ANOTHER installation that a running mtx-traefik belongs to, read from the container's labels
 # (key=value, comma separated, as "docker ps --format {{.Labels}}" prints them); empty when the container is this
 # folder's, or does not say. Folders are compared as Windows compares them: full path, any letter case.
 function Get-OtherInstallDir([string]$Labels, [string]$RepoRoot) {
@@ -294,7 +294,7 @@ function Remove-FileValue([string]$Path, [string]$Key) {
 # The running agent answers 'upgrade begin|status|health' and 'engines prefetch' (lane U-2) through its own binary in
 # its container. Its control file exists only while an agent that has these verbs runs: it is checked before every
 # verb, because an agent image without them would take the verb for its arguments and start a second agent process.
-$script:AgentContainer   = 'mgx-agent'
+$script:AgentContainer   = 'mtx-agent'
 $script:AgentCli         = '/app/agent/migratrix-agent'
 $script:AgentControlFile = '/data/migratrix/upgrade-control.json'
 $script:AgentLockInImage = '/app/agent/engines.lock.json'
@@ -302,14 +302,13 @@ $script:UpgradeTaskName  = 'Migratrix agent upgrade'
 # How often the unattended run looks for a new release (design 4.4); the Upgrade button is seen within a minute.
 $script:ReleaseCheckSeconds = 900
 $script:ImageRepos = @{
-    AGENT_TAG = 'mgx-agent'; RISK_TAG = 'mgx-risk-assessment'; SQL_ANALYSER_TAG = 'mgx-sql-analyser'
-    JAVA_ANALYZER_TAG = 'mgx-java-analyzer'; PYTHON_ANALYZER_TAG = 'mgx-python-analyzer'
+    AGENT_TAG = 'mtx-agent'; RISK_TAG = 'mtx-risk-assessment'; SQL_ANALYSER_TAG = 'mtx-sql-analyser'
+    JAVA_ANALYZER_TAG = 'mtx-java-analyzer'; PYTHON_ANALYZER_TAG = 'mtx-python-analyzer'
 }
 $script:UpgradeLockDir = ""
 $script:UpgradeEnvFile = ""
 
 function Test-AgentHasVerbs {
-    $script:AgentContainer = Get-ContainerName 'agent'   # upgrade-only: mtx-agent of an earlier release (see below)
     cmd /c "docker exec $script:AgentContainer test -f $script:AgentControlFile >nul 2>&1"
     return ($LASTEXITCODE -eq 0)
 }
@@ -328,143 +327,6 @@ function Get-AgentUpgradeState {
     if ($answer.Exit -eq 2 -or $answer.Lines.Count -eq 0) { return 'unreachable' }
     return ([string]$answer.Lines[0]).Trim()
 }
-
-# --- UPGRADE-ONLY: installs of the releases before the mgx- names (remove once no install runs them) ---------------
-# Until 2026-12 the containers and volumes were named mtx-* (mtx-agent, mtx-traefik, <project>_mtx-data,
-# <project>_mtx-engine-packages). This block is the only place that knows those names. It lets -Upgrade, the
-# scheduled runner and a re-run in the same folder take such an install over: the old container names are
-# recognised, and the data volumes are copied once into the mgx-* ones before the new containers start. The engine
-# packages are copied too, not downloaded again: the new agent's start check wants its engines, and a copy needs
-# neither the registry nor the time a download takes. The old volumes are never deleted: a rollback starts the
-# earlier release's compose file, which names them, on its untouched data. As migratrix-install.sh.
-$script:OldVolumes = [ordered]@{ 'mtx-data' = 'mgx-data'; 'mtx-engine-packages' = 'mgx-engine-packages' }
-$script:CopyMark = '.mgx-copy-incomplete'
-$script:VolumesCopied = $false
-
-# The running mgx-<base>, else a running mtx-<base>, else whichever of the two exists, else mgx-<base>.
-function Get-ContainerName([string]$Base) {
-    $running = @(cmd /c "docker ps --format {{.Names}} 2>nul" | ForEach-Object { "$_".Trim() })
-    foreach ($name in @("mgx-$Base", "mtx-$Base")) { if ($running -contains $name) { return $name } }
-    $all = @(cmd /c "docker ps -a --format {{.Names}} 2>nul" | ForEach-Object { "$_".Trim() })
-    foreach ($name in @("mgx-$Base", "mtx-$Base")) { if ($all -contains $name) { return $name } }
-    return "mgx-$Base"
-}
-
-# The Compose project of the install folder: its volumes are <project>_<name>.
-function Get-ComposeProject([string]$RepoRoot, [string]$EnvFile) {
-    $project = ""
-    Push-Location $RepoRoot
-    try {
-        $json = (@(cmd /c "docker compose config --format json 2>nul") -join "`n")
-        if ($json) { try { $project = [string]($json | ConvertFrom-Json).name } catch { } }
-    } finally { Pop-Location }
-    if (-not $project) { $project = Get-FileValue $EnvFile 'COMPOSE_PROJECT_NAME' }
-    if (-not $project) { $project = ((Split-Path $RepoRoot -Leaf).ToLowerInvariant() -replace '[^a-z0-9_-]', '') }
-    return $project
-}
-
-function Test-VolumeExists([string]$Volume) {
-    cmd /c "docker volume inspect $Volume >nul 2>&1"
-    return ($LASTEXITCODE -eq 0)
-}
-
-# Whether the volume holds the mark of a copy that did not finish.
-function Test-CopyUnfinished([string]$Volume, [string]$Image) {
-    cmd /c "docker run --rm --network none --user 0 --entrypoint sh -v ${Volume}:/to $Image -c `"test -f /to/$script:CopyMark`" >nul 2>&1"
-    return ($LASTEXITCODE -eq 0)
-}
-
-# Whether this folder has an old volume at all / an old volume with no mgx-* volume yet (no image needed to ask).
-function Test-OldVolumesPresent([string]$RepoRoot, [string]$EnvFile) {
-    $project = Get-ComposeProject $RepoRoot $EnvFile
-    foreach ($old in $script:OldVolumes.Keys) { if (Test-VolumeExists "${project}_$old") { return $true } }
-    return $false
-}
-function Test-OldVolumesWaiting([string]$RepoRoot, [string]$EnvFile) {
-    $project = Get-ComposeProject $RepoRoot $EnvFile
-    foreach ($old in $script:OldVolumes.Keys) {
-        if ((Test-VolumeExists "${project}_$old") -and -not (Test-VolumeExists "${project}_$($script:OldVolumes[$old])")) { return $true }
-    }
-    return $false
-}
-
-# Copies each old volume of the folder into its mgx-* volume, once. True when there was nothing to copy or every copy
-# finished; false (said) otherwise, with the earlier release's containers started again. Safe to run again: a copy
-# that did not finish leaves its mark, and the next run empties that volume and copies afresh; a finished copy (no
-# mark) is never copied over.
-function Invoke-OldVolumeMigration([string]$RepoRoot, [string]$EnvFile, [string]$Image) {
-    $project = Get-ComposeProject $RepoRoot $EnvFile
-    $todo = [ordered]@{}
-    foreach ($oldName in $script:OldVolumes.Keys) {
-        $old = "${project}_$oldName"; $new = "${project}_$($script:OldVolumes[$oldName])"
-        if (-not (Test-VolumeExists $old)) { continue }
-        if ((Test-VolumeExists $new) -and -not (Test-CopyUnfinished $new $Image)) { continue }
-        $todo[$old] = $new
-    }
-    if ($todo.Count -eq 0) { return $true }
-    Write-Host ""
-    Write-Host "This installation was set up by an earlier release, whose containers and volumes are named mtx-*."
-    Write-Host "Copying its data into the new volumes (once; the old volumes stay as they are)..."
-    # Nothing may write to an old volume while it is copied: the containers that use one are stopped first.
-    $stopped = @()
-    foreach ($old in $todo.Keys) {
-        foreach ($id in @(cmd /c "docker ps -q --filter volume=$old 2>nul")) {
-            $id = "$id".Trim()
-            if ($id -and $stopped -notcontains $id) { $stopped += $id }
-        }
-    }
-    if ($stopped.Count -gt 0) {
-        Write-Host "   Stopping the containers of the earlier release that use them..."
-        cmd /c "docker stop -t 60 $($stopped -join ' ') >nul"
-        if ($LASTEXITCODE -ne 0) {
-            cmd /c "docker start $($stopped -join ' ') >nul 2>&1"
-            Write-Host ""
-            Write-Host "The containers of the earlier release could not be stopped, so their data was not copied." -ForegroundColor Red
-            Write-Host "   Nothing was started on an empty volume, and the earlier release keeps running on its own data."
-            return $false
-        }
-    }
-    $copy = "set -e; touch /to/$script:CopyMark; find /to -mindepth 1 -maxdepth 1 ! -name $script:CopyMark -exec rm -rf {} +; cp -a /from/. /to/; rm -f /to/$script:CopyMark"
-    foreach ($old in $todo.Keys) {
-        $new = $todo[$old]
-        Write-Host "   $old -> $new"
-        $ok = Test-VolumeExists $new
-        if (-not $ok) {
-            cmd /c "docker volume create --label com.docker.compose.project=$project --label com.docker.compose.volume=$($new.Substring($project.Length + 1)) $new >nul"
-            $ok = ($LASTEXITCODE -eq 0)
-        }
-        if ($ok) {
-            # Not through cmd: its messages (a full disk, say) reach the person as they are.
-            & docker run --rm --network none --user 0 --entrypoint sh -v "${old}:/from:ro" -v "${new}:/to" $Image -c $copy
-            $ok = ($LASTEXITCODE -eq 0)
-        }
-        if (-not $ok) {
-            if ($stopped.Count -gt 0) { cmd /c "docker start $($stopped -join ' ') >nul 2>&1" }
-            Write-Host ""
-            Write-Host "The data of the earlier release could not be copied into $new (see the message above)." -ForegroundColor Red
-            Write-Host "   Nothing was started on an empty volume. The earlier release's data is untouched in $old, and its"
-            Write-Host "   containers are started again on it. Free space or fix the cause, then run the installer again: the"
-            Write-Host "   copy starts over."
-            return $false
-        }
-    }
-    $script:VolumesCopied = $true
-    Write-Host "   Copied. The old volumes are kept; once the new version runs well you may remove them:"
-    foreach ($old in $todo.Keys) { Write-Host "      docker volume rm $old" }
-    return $true
-}
-
-# After a rollback onto the earlier release (whose compose file names the old volumes) the copies are out of date as
-# soon as its agent writes again. They get the mark, so the next upgrade copies afresh.
-function Set-CopiesStale([string]$RepoRoot, [string]$EnvFile, [string]$Image) {
-    $project = Get-ComposeProject $RepoRoot $EnvFile
-    foreach ($newName in $script:OldVolumes.Values) {
-        $new = "${project}_$newName"
-        if (-not (Test-VolumeExists $new)) { continue }
-        cmd /c "docker run --rm --network none --user 0 --entrypoint sh -v ${new}:/to $Image -c `"touch /to/$script:CopyMark`" >nul 2>&1"
-    }
-}
-# --- end of UPGRADE-ONLY ------------------------------------------------------------------------------------------
 
 # One upgrade at a time on this machine (the Scheduled Task and a person's -Upgrade). The refreshed installer that
 # the unattended run starts shares its parent's lock.
@@ -711,19 +573,16 @@ function Complete-Upgrade([string]$RepoRoot, [string]$EnvFile, [string]$Registry
 
 # Design 4.3: the previous versions back (their images are still here), then their health. Ends the run: exit 5
 # when the previous version runs again, 6 when the rollback failed too.
-function Invoke-Rollback([string]$RepoRoot, [string]$EnvFile, [string]$Target, [string]$Why, [string]$RegistryPrefix) {
+function Invoke-Rollback([string]$RepoRoot, [string]$EnvFile, [string]$Target, [string]$Why) {
     Write-Host ""
     Write-Host "The new version did not pass its start checks: $Why" -ForegroundColor Yellow
     Write-Host "Rolling back to the previous versions..."
-    $newAgentImage = "${RegistryPrefix}mgx-agent:" + (Get-FileValue $EnvFile 'AGENT_TAG')
     foreach ($key in $script:ImageRepos.Keys) {
         $prev = Get-FileValue $EnvFile "${key}_PREVIOUS"
         if ($prev) { Set-FileValue $EnvFile $key $prev }
     }
     $previousCompose = Join-Path $RepoRoot 'docker-compose.previous.yml'
     if (Test-Path $previousCompose) { Copy-Item -Force $previousCompose (Join-Path $RepoRoot 'docker-compose.yml') }
-    # Upgrade-only: back onto an earlier release that names the mtx-* volumes, the mgx-* copies go out of date.
-    if (Select-String -Path (Join-Path $RepoRoot 'docker-compose.yml') -SimpleMatch 'mtx-data:' -Quiet) { Set-CopiesStale $RepoRoot $EnvFile $newAgentImage }
     Set-FileValue $EnvFile 'MIGRATRIX_UPGRADE_FAILED' $Target
     $previousAgent = (Get-FileValue $EnvFile 'AGENT_TAG').TrimStart('v')
     if ((Invoke-ComposeUp $RepoRoot) -and (Wait-AgentHealthy $previousAgent -Previous)) {
@@ -919,8 +778,8 @@ This is Windows Server: the default mode (localhost) would give an agent that on
             $list = $list -replace '[\s$''"`]', ''
             # The other containers are reached by name, never through the proxy.
             $names = @()
-            # 'sqlglot' (the analyser's container name before mgx-sql-analyser) is dropped from a list an earlier install wrote.
-            foreach ($name in (@($list -split ',' | Where-Object { $_.Trim() -ne 'sqlglot' }) + @('localhost', '127.0.0.1', 'risk-assessment', 'mgx-sql-analyser', 'java-analyzer', 'python-analyzer', 'host.docker.internal'))) {
+            # 'sqlglot' (the analyser's container name before mtx-sql-analyser) is dropped from a list an earlier install wrote.
+            foreach ($name in (@($list -split ',' | Where-Object { $_.Trim() -ne 'sqlglot' }) + @('localhost', '127.0.0.1', 'risk-assessment', 'mtx-sql-analyser', 'java-analyzer', 'python-analyzer', 'host.docker.internal'))) {
                 if ($name -and ($names -notcontains $name)) { $names += $name }
             }
             $script:NoProxyValue = $names -join ','
@@ -946,16 +805,15 @@ This is Windows Server: the default mode (localhost) would give an agent that on
     if ($agentPortValue -notmatch '^\d+$') { $agentPortValue = '4002' }
     if ($httpsPortValue -eq $agentPortValue) { throw "HTTPS_PORT and AGENT_PORT are both $httpsPortValue; they must differ" }
     $dockerUp = Test-DockerUp
-    # "Own" is the container Docker Compose started from THIS folder: a running mgx-traefik of another
+    # "Own" is the container Docker Compose started from THIS folder: a running mtx-traefik of another
     # installation folder holds its ports against this one (INST-3; the check used to exempt any container of that
     # name). A container that does not say which folder it belongs to is taken as this installation's, as before.
     $ownPorts = ""
     $otherInstallDir = ""
     if ($dockerUp) {
-        $traefikName = Get-ContainerName 'traefik'   # upgrade-only: mtx-traefik of an earlier release counts too
-        $labels = [string](cmd /c "docker ps --filter name=$traefikName --format {{.Labels}} 2>nul" | Select-Object -First 1)
+        $labels = [string](cmd /c "docker ps --filter name=mtx-traefik --format {{.Labels}} 2>nul" | Select-Object -First 1)
         $otherInstallDir = Get-OtherInstallDir $labels $RepoRoot
-        if (-not $otherInstallDir) { $ownPorts = [string](cmd /c "docker ps --filter name=$traefikName --format {{.Ports}} 2>nul") }
+        if (-not $otherInstallDir) { $ownPorts = [string](cmd /c "docker ps --filter name=mtx-traefik --format {{.Ports}} 2>nul") }
     }
     $taken = @()
     foreach ($check in @(@('HTTPS_PORT', $httpsPortValue, '-HttpsPort'), @('AGENT_PORT', $agentPortValue, '-AgentPort'))) {
@@ -1325,10 +1183,10 @@ tls:
 
     # --- the engine packages' key: checked before anything starts --------------------
     # As migratrix-install.sh: the packages are not in the image (the agent downloads them on demand into
-    # mgx-engine-packages, empty at install), so only the analyser's trust key is checked here: present, and a key.
+    # mtx-engine-packages, empty at install), so only the analyser's trust key is checked here: present, and a key.
     # Each package is verified when the agent writes it and again when the analyser loads it.
     if ($dockerUp) {
-        $analyserImage = "${RegistryPrefix}mgx-sql-analyser:" + (Get-FileValue $tagsFile 'SQL_ANALYSER_TAG')
+        $analyserImage = "${RegistryPrefix}mtx-sql-analyser:" + (Get-FileValue $tagsFile 'SQL_ANALYSER_TAG')
         cmd /c "docker image inspect $analyserImage >nul 2>&1"
         if ($LASTEXITCODE -eq 0) {
             docker run --rm --network none --entrypoint /app/analyser/Migratrix.SqlAnalyser $analyserImage packages verify --key-only
@@ -1345,7 +1203,7 @@ tls:
     # image's own list followed by the extra CA. Rebuilt on every run (a new image may carry a newer list).
     $caNote = ""
     if (Test-Path $ExtraCa) {
-        $agentImage = "${RegistryPrefix}mgx-agent:" + (Get-FileValue $tagsFile 'AGENT_TAG')
+        $agentImage = "${RegistryPrefix}mtx-agent:" + (Get-FileValue $tagsFile 'AGENT_TAG')
         $tmpBundle = Join-Path $env:TEMP ("migratrix-ca-" + [guid]::NewGuid().ToString('N') + ".pem")
         $built = $false
         if ($dockerUp) {
@@ -1396,7 +1254,7 @@ tls:
             if (Test-PreviousTags $EnvFile) {
                 # An upgrade stopped after its swap (the machine or this window was stopped): finished here.
                 Write-Host "An upgrade to $upgradeTarget was swapped but not finished: checking the agent..."
-                if (-not (Wait-AgentHealthy $upgradeTarget)) { Invoke-Rollback $RepoRoot $EnvFile $upgradeTarget $script:HealthFailing $RegistryPrefix }
+                if (-not (Wait-AgentHealthy $upgradeTarget)) { Invoke-Rollback $RepoRoot $EnvFile $upgradeTarget $script:HealthFailing }
                 Complete-Upgrade $RepoRoot $EnvFile $RegistryPrefix
                 Write-Host "Upgraded to $upgradeTarget; the previous images are removed." -ForegroundColor Green
                 $script:InstallExit = 0
@@ -1409,29 +1267,23 @@ tls:
 
         $agentChanged = $newTags.Contains('AGENT_TAG')
         $agentState = Get-AgentUpgradeState
-        $script:AgentContainer = Get-ContainerName 'agent'   # upgrade-only: mtx-agent of an earlier release
         $agentRunning = [bool](@(cmd /c "docker ps --format {{.Names}} 2>nul") -contains $script:AgentContainer)
 
         # Step 5: the versions that run are kept as <KEY>_PREVIOUS, the new ones written, the containers recreated.
         $swap = {
-            # Upgrade-only: an install of an earlier release keeps its data in mtx-* volumes; they are copied first,
-            # while .env still names the running versions. A failed copy ends here with nothing changed.
-            if (-not (Invoke-OldVolumeMigration $RepoRoot $EnvFile ("${RegistryPrefix}mgx-agent:" + (Get-FileValue $tagsFile 'AGENT_TAG')))) {
-                throw "The upgrade to $upgradeTarget was not made; the earlier version runs again."
-            }
             foreach ($key in $newTags.Keys) {
                 $old = Get-FileValue $EnvFile $key
                 if ($old) { Set-EnvVar "${key}_PREVIOUS" $old }
                 Set-EnvVar $key $newTags[$key]
             }
             if (-not (Invoke-ComposeUp $RepoRoot)) {
-                Invoke-Rollback $RepoRoot $EnvFile $upgradeTarget "the containers could not be started on the new versions (see the message above)" $RegistryPrefix
+                Invoke-Rollback $RepoRoot $EnvFile $upgradeTarget "the containers could not be started on the new versions (see the message above)"
             }
         }
 
         if ($agentChanged -and $agentState -ne 'unreachable') {
             # --- 2. prefetch: the new image's lock to the running agent, which fetches its engines ahead (not fatal)
-            $newAgentImage = "${RegistryPrefix}mgx-agent:" + (Get-FileValue $tagsFile 'AGENT_TAG')
+            $newAgentImage = "${RegistryPrefix}mtx-agent:" + (Get-FileValue $tagsFile 'AGENT_TAG')
             Write-Host "Fetching the engines of $upgradeTarget ahead; the agent keeps working meanwhile..."
             $lockFile = Join-Path $env:TEMP ("migratrix-lock-" + [guid]::NewGuid().ToString('N') + ".json")
             try {
@@ -1510,7 +1362,7 @@ tls:
             Write-Host "Drained. Swapping to the new versions..."
             & $swap
             Write-Host "Waiting for the new agent to pass its start checks..."
-            if (-not (Wait-AgentHealthy $upgradeTarget)) { Invoke-Rollback $RepoRoot $EnvFile $upgradeTarget $script:HealthFailing $RegistryPrefix }
+            if (-not (Wait-AgentHealthy $upgradeTarget)) { Invoke-Rollback $RepoRoot $EnvFile $upgradeTarget $script:HealthFailing }
             Complete-Upgrade $RepoRoot $EnvFile $RegistryPrefix
             Write-Host "Upgraded to $upgradeTarget. The agent took up the work that waited; the previous images are removed." -ForegroundColor Green
             Write-Host "   Settings > Agents on the Platform shows its version.   docker compose logs -f agent   shows it working."
@@ -1539,25 +1391,13 @@ tls:
         $waitFor = (Get-FileValue $EnvFile 'AGENT_TAG').TrimStart('v')
         if ($agentChanged -or (Test-AgentHasVerbs)) {
             Write-Host "Waiting for the agent to pass its start checks..."
-            if (-not (Wait-AgentHealthy $waitFor)) { Invoke-Rollback $RepoRoot $EnvFile $upgradeTarget $script:HealthFailing $RegistryPrefix }
+            if (-not (Wait-AgentHealthy $waitFor)) { Invoke-Rollback $RepoRoot $EnvFile $upgradeTarget $script:HealthFailing }
         }
         Complete-Upgrade $RepoRoot $EnvFile $RegistryPrefix
         Write-Host "Upgraded. Settings > Agents on the Platform shows the agent's version; the previous images are removed." -ForegroundColor Green
         Write-Host "   docker compose logs -f agent   shows the agent starting."
         $script:InstallExit = 0
         return
-    }
-
-    # --- upgrade-only: a re-run in the folder of an install of an earlier release (mtx-* volumes) ----------------
-    # 'docker compose up -d' below would start the new containers on new, empty volumes: the data is copied first.
-    # Its containers are stopped for the copy; the start below replaces them.
-    if (-not $dockerDown -and -not $NoPull -and (Test-OldVolumesPresent $RepoRoot $EnvFile)) {
-        if (-not (Invoke-OldVolumeMigration $RepoRoot $EnvFile ("${RegistryPrefix}mgx-agent:" + (Get-FileValue $tagsFile 'AGENT_TAG')))) {
-            throw "The data of the earlier release was not copied, so the agent must not be started yet (see above)."
-        }
-    }
-    if (-not $dockerDown -and $NoPull -and (Test-OldVolumesWaiting $RepoRoot $EnvFile)) {
-        Write-Warning "This folder holds the data of an earlier release in volumes named mtx-*. Do not start the agent yet: run the installer again without -NoPull first. It copies that data into the new volumes; started now, the agent would begin on empty ones."
     }
 
     Write-Host ""
@@ -1582,7 +1422,6 @@ tls:
     Write-Host "   docker compose up -d"
     Write-Host ""
     if ($caNote) { Write-Host "   WARNING: $caNote" }
-    if ($script:VolumesCopied) { Write-Host "   The containers of the earlier release are stopped and their data is copied: this start replaces them." }
     if ($proxyNote) { Write-Host "   The agent reaches Migratrix through the proxy $proxyNote." }
     if ($Replace) { Write-Host "   This start takes over from the agent that is connected with the same key; that one then stops serving." }
     switch ($Mode) {

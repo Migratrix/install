@@ -57,10 +57,10 @@
 # A second agent on a key whose agent is connected is refused and keeps trying. --replace makes this
 # installation take over from the one that is connected, once (MIGRATRIX_AGENT_REPLACE in .env).
 #
-# SQL engines: the SQL analyser (mgx-sql-analyser) always runs. Nothing is chosen at install:
+# SQL engines: the SQL analyser (mtx-sql-analyser) always runs. Nothing is chosen at install:
 # the parser of an engine the analyser does not read itself (Oracle, PostgreSQL, BigQuery, ...) is a signed engine
 # package that the agent downloads when the engine is picked in a connection form, into the volume
-# mgx-engine-packages (ENGINE-DELIVERY-DESIGN). The agent reaches the registry through the proxy below, if any.
+# mtx-engine-packages (ENGINE-DELIVERY-DESIGN). The agent reaches the registry through the proxy below, if any.
 #
 # Image versions: the installer writes the released image tags (versions.env, downloaded and checked by the
 # bootstrap) into .env. They are fixed tags - nothing here follows "latest" - so the machine stays on them until
@@ -221,7 +221,7 @@ sha256_of() {
 # The running agent answers `upgrade begin|status|health` and `engines prefetch` (lane U-2) through its own binary in
 # its container. Its control file exists only while an agent that has these verbs runs: it is checked before every
 # verb, because an agent image without them would take the verb for its arguments and start a second agent process.
-AGENT_CONTAINER="mgx-agent"
+AGENT_CONTAINER="mtx-agent"
 AGENT_CLI="/app/agent/migratrix-agent"
 AGENT_CONTROL_FILE="/data/migratrix/upgrade-control.json"
 AGENT_LOCK_IN_IMAGE="/app/agent/engines.lock.json"
@@ -270,7 +270,6 @@ take_upgrade_lock() {
 }
 
 agent_has_verbs() {
-  AGENT_CONTAINER="$(container_named agent)"   # upgrade-only: mtx-agent of an earlier release (see below)
   docker exec "$AGENT_CONTAINER" test -f "$AGENT_CONTROL_FILE" >/dev/null 2>&1
 }
 
@@ -288,146 +287,6 @@ agent_upgrade_state() {
   if [ "$rc" = "2" ] || [ -z "$out" ]; then echo "unreachable"; return 0; fi
   printf '%s\n' "$out" | head -n1 | tr -d '\r'
 }
-
-# --- UPGRADE-ONLY: installs of the releases before the mgx- names (remove once no install runs them) ---------------
-# Until 2026-12 the containers and volumes were named mtx-* (mtx-agent, mtx-traefik, <project>_mtx-data,
-# <project>_mtx-engine-packages). This block is the only place that knows those names. It lets --upgrade, the
-# scheduled runner and a re-run in the same folder take such an install over: the old container names are
-# recognised, and the data volumes are copied once into the mgx-* ones before the new containers start. The engine
-# packages are copied too, not downloaded again: the new agent's start check wants its engines, and a copy needs
-# neither the registry nor the time a download takes. The old volumes are never deleted: a rollback starts the
-# earlier release's compose file, which names them, on its untouched data.
-OLD_VOLUMES="mtx-data:mgx-data mtx-engine-packages:mgx-engine-packages"
-COPY_MARK=".mgx-copy-incomplete"
-VOLUMES_COPIED=0
-
-# container_named <base>: the running mgx-<base>, else a running mtx-<base>, else whichever of the two exists, else
-# mgx-<base>.
-container_named() {
-  local base="$1" running all n
-  running="$(docker ps --format '{{.Names}}' 2>/dev/null || true)"
-  for n in "mgx-$base" "mtx-$base"; do
-    case "
-$running
-" in *"
-$n
-"*) printf '%s' "$n"; return 0 ;; esac
-  done
-  all="$(docker ps -a --format '{{.Names}}' 2>/dev/null || true)"
-  for n in "mgx-$base" "mtx-$base"; do
-    case "
-$all
-" in *"
-$n
-"*) printf '%s' "$n"; return 0 ;; esac
-  done
-  printf 'mgx-%s' "$base"
-}
-
-# The Compose project of this folder: its volumes are <project>_<name>.
-compose_project() {
-  local p
-  p="$(cd "$REPO_ROOT" && docker compose config --format json 2>/dev/null | json_field name || true)"
-  [ -n "$p" ] || p="$(value_of "$ENV_FILE" COMPOSE_PROJECT_NAME)"
-  [ -n "$p" ] || p="$(basename "$REPO_ROOT" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9_-')"
-  printf '%s' "$p"
-}
-
-volume_exists() { docker volume inspect "$1" >/dev/null 2>&1; }
-
-# volume_copy_unfinished <volume> <image>: 0 when the volume holds the mark of a copy that did not finish.
-volume_copy_unfinished() {
-  docker run --rm --network none --user 0 --entrypoint sh -v "$1:/to" "$2" -c "test -f /to/$COPY_MARK" >/dev/null 2>&1
-}
-
-# old_volumes_present: 0 when this folder has an old volume at all (whether its copy is done is migrate_old_volumes'
-# question). old_volumes_waiting: 0 when an old volume has no mgx-* volume yet (no image needed to ask).
-old_volumes_present() {
-  local project pair
-  project="$(compose_project)"
-  for pair in $OLD_VOLUMES; do volume_exists "${project}_${pair%%:*}" && return 0; done
-  return 1
-}
-old_volumes_waiting() {
-  local project pair
-  project="$(compose_project)"
-  for pair in $OLD_VOLUMES; do
-    volume_exists "${project}_${pair%%:*}" && ! volume_exists "${project}_${pair#*:}" && return 0
-  done
-  return 1
-}
-
-# migrate_old_volumes <image>: copies each old volume of this folder into its mgx-* volume, once. 0 when there was
-# nothing to copy or every copy finished; 1 (said) otherwise, with the earlier release's containers started again.
-# Safe to run again: a copy that did not finish leaves its mark, and the next run empties that volume and copies
-# afresh; a finished copy (no mark) is never copied over.
-migrate_old_volumes() {
-  local image="$1" project pair old new todo="" stopped="" id
-  project="$(compose_project)"
-  for pair in $OLD_VOLUMES; do
-    old="${project}_${pair%%:*}"; new="${project}_${pair#*:}"
-    volume_exists "$old" || continue
-    if volume_exists "$new" && ! volume_copy_unfinished "$new" "$image"; then continue; fi
-    todo="$todo $old:$new"
-  done
-  [ -n "$todo" ] || return 0
-  echo ""
-  echo "This installation was set up by an earlier release, whose containers and volumes are named mtx-*."
-  echo "Copying its data into the new volumes (once; the old volumes stay as they are)..."
-  # Nothing may write to an old volume while it is copied: the containers that use one are stopped first.
-  for pair in $todo; do
-    for id in $(docker ps -q --filter "volume=${pair%%:*}" 2>/dev/null || true); do
-      case " $stopped " in *" $id "*) ;; *) stopped="$stopped $id" ;; esac
-    done
-  done
-  if [ -n "$stopped" ]; then
-    echo "   Stopping the containers of the earlier release that use them..."
-    # shellcheck disable=SC2086
-    if ! docker stop -t 60 $stopped >/dev/null; then
-      echo "" >&2
-      echo "❌ The containers of the earlier release could not be stopped, so their data was not copied." >&2
-      # shellcheck disable=SC2086
-      docker start $stopped >/dev/null 2>&1 || true
-      echo "   Nothing was started on an empty volume, and the earlier release keeps running on its own data." >&2
-      return 1
-    fi
-  fi
-  for pair in $todo; do
-    old="${pair%%:*}"; new="${pair#*:}"
-    echo "   $old -> $new"
-    if ! { volume_exists "$new" || docker volume create --label "com.docker.compose.project=$project" \
-             --label "com.docker.compose.volume=${new#"${project}"_}" "$new" >/dev/null; } \
-       || ! docker run --rm --network none --user 0 --entrypoint sh -v "$old:/from:ro" -v "$new:/to" "$image" -c \
-             "set -e; touch /to/$COPY_MARK; find /to -mindepth 1 -maxdepth 1 ! -name $COPY_MARK -exec rm -rf {} +; cp -a /from/. /to/; rm -f /to/$COPY_MARK"; then
-      echo "" >&2
-      echo "❌ The data of the earlier release could not be copied into $new (see the message above)." >&2
-      echo "   Nothing was started on an empty volume. The earlier release's data is untouched in $old, and its" >&2
-      echo "   containers are started again on it. Free space or fix the cause, then run the installer again: the" >&2
-      echo "   copy starts over." >&2
-      # shellcheck disable=SC2086
-      [ -z "$stopped" ] || docker start $stopped >/dev/null 2>&1 || true
-      return 1
-    fi
-  done
-  VOLUMES_COPIED=1
-  echo "   Copied. The old volumes are kept; once the new version runs well you may remove them:"
-  for pair in $todo; do echo "      docker volume rm ${pair%%:*}"; done
-  return 0
-}
-
-# mark_copies_stale <image>: after a rollback onto the earlier release (whose compose file names the old volumes) the
-# copies are out of date as soon as its agent writes again. They get the mark, so the next upgrade copies afresh.
-mark_copies_stale() {
-  local image="$1" project pair new
-  project="$(compose_project)"
-  for pair in $OLD_VOLUMES; do
-    new="${project}_${pair#*:}"
-    volume_exists "$new" || continue
-    docker run --rm --network none --user 0 --entrypoint sh -v "$new:/to" "$image" -c "touch /to/$COPY_MARK" \
-      >/dev/null 2>&1 || true
-  done
-}
-# --- end of UPGRADE-ONLY ------------------------------------------------------------------------------------------
 
 # The file a published name is kept under in this directory.
 local_path_of() {
@@ -737,8 +596,8 @@ if [ -n "$HTTPS_PROXY_VAL$HTTP_PROXY_VAL" ]; then
   esac
   # The other containers are reached by name, never through the proxy.
   merged=""
-  for name in $(printf '%s' "$NO_PROXY_VAL" | tr ',' ' ') localhost 127.0.0.1 risk-assessment mgx-sql-analyser java-analyzer python-analyzer host.docker.internal; do
-    # "sqlglot": the analyser's container name before mgx-sql-analyser, kept by a .env of an earlier install.
+  for name in $(printf '%s' "$NO_PROXY_VAL" | tr ',' ' ') localhost 127.0.0.1 risk-assessment mtx-sql-analyser java-analyzer python-analyzer host.docker.internal; do
+    # "sqlglot": the analyser's container name before mtx-sql-analyser, kept by a .env of an earlier install.
     [ "$name" = "sqlglot" ] && continue
     case ",$merged," in *",$name,"*) : ;; *) merged="${merged:+$merged,}$name" ;; esac
   done
@@ -792,7 +651,7 @@ port_in_use() {
   (exec 3<>"/dev/tcp/127.0.0.1/$p") >/dev/null 2>&1
 }
 # Ports this installation's own proxy container already publishes (a re-run or an upgrade). "Own" is the
-# container Docker Compose started from THIS folder: a running mgx-traefik of another installation folder
+# container Docker Compose started from THIS folder: a running mtx-traefik of another installation folder
 # holds its ports against this one (INST-3; the check used to exempt any container of that name, and the install
 # then failed later, at "docker compose up", on the container name). A container that does not say which folder
 # it belongs to is taken as this installation's, as before.
@@ -800,12 +659,11 @@ physical_dir() { (cd "$1" 2>/dev/null && pwd -P) || printf '%s' "$1"; }
 OWN_PORTS=""
 OTHER_INSTALL_DIR=""
 if [ "$DOCKER_UP" = "1" ]; then
-  TRAEFIK_CONTAINER="$(container_named traefik)"   # upgrade-only: mtx-traefik of an earlier release counts too
-  traefik_dir="$(docker ps --filter "name=^${TRAEFIK_CONTAINER}\$" --format '{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null | head -n1 || true)"
+  traefik_dir="$(docker ps --filter 'name=^mtx-traefik$' --format '{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null | head -n1 || true)"
   if [ -n "$traefik_dir" ] && [ "$(physical_dir "$traefik_dir")" != "$(physical_dir "$REPO_ROOT")" ]; then
     OTHER_INSTALL_DIR="$traefik_dir"
   else
-    OWN_PORTS="$(docker ps --filter "name=^${TRAEFIK_CONTAINER}\$" --format '{{.Ports}}' 2>/dev/null || true)"
+    OWN_PORTS="$(docker ps --filter 'name=^mtx-traefik$' --format '{{.Ports}}' 2>/dev/null || true)"
   fi
 fi
 port_holder() { # best effort: who holds port $1
@@ -1053,11 +911,11 @@ fi
 
 image_repo_of() {
   case "$1" in
-    AGENT_TAG) echo mgx-agent ;;
-    RISK_TAG) echo mgx-risk-assessment ;;
-    SQL_ANALYSER_TAG) echo mgx-sql-analyser ;;
-    JAVA_ANALYZER_TAG) echo mgx-java-analyzer ;;
-    PYTHON_ANALYZER_TAG) echo mgx-python-analyzer ;;
+    AGENT_TAG) echo mtx-agent ;;
+    RISK_TAG) echo mtx-risk-assessment ;;
+    SQL_ANALYSER_TAG) echo mtx-sql-analyser ;;
+    JAVA_ANALYZER_TAG) echo mtx-java-analyzer ;;
+    PYTHON_ANALYZER_TAG) echo mtx-python-analyzer ;;
   esac
 }
 
@@ -1279,10 +1137,10 @@ fi
 
 # --- the engine packages' key: checked before anything starts ---------------------
 # The analyser image carries the public key the engine packages are signed with; the packages themselves are not in
-# the image (the agent downloads them on demand into mgx-engine-packages, empty at install), so only the trust key is
+# the image (the agent downloads them on demand into mtx-engine-packages, empty at install), so only the trust key is
 # checked here (packages verify --key-only): present, and a key. Each package is verified when the agent writes it and
 # again when the analyser loads it.
-ANALYSER_IMAGE="${REGISTRY_PREFIX}mgx-sql-analyser:$(value_of "$TAGS_FILE" SQL_ANALYSER_TAG)"
+ANALYSER_IMAGE="${REGISTRY_PREFIX}mtx-sql-analyser:$(value_of "$TAGS_FILE" SQL_ANALYSER_TAG)"
 if [ "$DOCKER_UP" = "1" ] && docker image inspect "$ANALYSER_IMAGE" >/dev/null 2>&1; then
   if ! docker run --rm --network none --entrypoint /app/analyser/Migratrix.SqlAnalyser "$ANALYSER_IMAGE" packages verify --key-only; then
     echo "" >&2
@@ -1300,7 +1158,7 @@ fi
 # image's own list followed by the extra CA. Rebuilt on every run (a new image may carry a newer list).
 CA_NOTE=""
 if [ -f "$EXTRA_CA" ]; then
-  AGENT_IMAGE="${REGISTRY_PREFIX}mgx-agent:$(value_of "$TAGS_FILE" AGENT_TAG)"
+  AGENT_IMAGE="${REGISTRY_PREFIX}mtx-agent:$(value_of "$TAGS_FILE" AGENT_TAG)"
   tmp_bundle="$(mktemp)"
   if [ "$DOCKER_UP" = "1" ] && docker image inspect "$AGENT_IMAGE" >/dev/null 2>&1 \
      && docker run --rm --network none --entrypoint cat "$AGENT_IMAGE" /etc/ssl/certs/ca-certificates.crt > "$tmp_bundle" 2>/dev/null \
@@ -1337,12 +1195,6 @@ compose_up() {
 # Step 5: the versions that run are kept as <KEY>_PREVIOUS, the new ones written, the containers recreated.
 swap_to_new() {
   local pair key old
-  # Upgrade-only: an install of an earlier release keeps its data in mtx-* volumes; they are copied first, while
-  # .env still names the running versions. A failed copy ends here with nothing changed.
-  if ! migrate_old_volumes "${REGISTRY_PREFIX}mgx-agent:$(value_of "$TAGS_FILE" AGENT_TAG)"; then
-    echo "   The upgrade to $UPGRADE_TARGET was not made; the earlier version runs again." >&2
-    exit 1
-  fi
   for pair in ${NEW_TAGS:-}; do
     key="${pair%%=*}"
     old="$(value_of "$ENV_FILE" "$key")"
@@ -1411,8 +1263,7 @@ finish_upgrade() {
 
 # Design 4.3: the previous versions back (their images are still here: no registry needed), then their health.
 roll_back() { # roll_back <why the new version failed>
-  local why="$1" key prev previous_agent new_agent_image
-  new_agent_image="${REGISTRY_PREFIX}mgx-agent:$(value_of "$ENV_FILE" AGENT_TAG)"
+  local why="$1" key prev previous_agent
   echo "" >&2
   echo "The new version did not pass its start checks: $why" >&2
   echo "Rolling back to the previous versions..." >&2
@@ -1421,8 +1272,6 @@ roll_back() { # roll_back <why the new version failed>
     [ -n "$prev" ] && set_env "$key" "$prev"
   done
   [ -f "$PREVIOUS_COMPOSE" ] && cp "$PREVIOUS_COMPOSE" "$REPO_ROOT/docker-compose.yml"
-  # Upgrade-only: back onto an earlier release that names the mtx-* volumes, the mgx-* copies go out of date.
-  if grep -q 'mtx-data:' "$REPO_ROOT/docker-compose.yml" 2>/dev/null; then mark_copies_stale "$new_agent_image"; fi
   set_env MIGRATRIX_UPGRADE_FAILED "$UPGRADE_TARGET"
   chmod 600 "$ENV_FILE"
   previous_agent="$(value_of "$ENV_FILE" AGENT_TAG)"; previous_agent="${previous_agent#v}"
@@ -1480,12 +1329,11 @@ if [ "$UPGRADE" = "1" ]; then
   case " ${NEW_TAGS:-} " in *" AGENT_TAG="*) AGENT_CHANGED=1 ;; esac
   AGENT_STATE="$(agent_upgrade_state)"
   AGENT_RUNNING=0
-  AGENT_CONTAINER="$(container_named agent)"   # upgrade-only: mtx-agent of an earlier release
   docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$AGENT_CONTAINER" && AGENT_RUNNING=1
 
   if [ "$AGENT_CHANGED" = "1" ] && [ "$AGENT_STATE" != "unreachable" ]; then
     # --- 2. prefetch: the new image's lock to the running agent, which fetches its engines ahead (not fatal) ----
-    NEW_AGENT_IMAGE="${REGISTRY_PREFIX}mgx-agent:$(value_of "$UPGRADE_ENV" AGENT_TAG)"
+    NEW_AGENT_IMAGE="${REGISTRY_PREFIX}mtx-agent:$(value_of "$UPGRADE_ENV" AGENT_TAG)"
     echo ""
     echo "Fetching the engines of $UPGRADE_TARGET ahead; the agent keeps working meanwhile..."
     LOCK_JSON="$(docker run --rm --network none --entrypoint cat "$NEW_AGENT_IMAGE" "$AGENT_LOCK_IN_IMAGE" 2>/dev/null || true)"
@@ -1612,21 +1460,6 @@ if [ "$UPGRADE" = "1" ]; then
   exit 0
 fi
 
-# --- upgrade-only: a re-run in the folder of an install of an earlier release (mtx-* volumes) --------------------
-# `docker compose up -d` below would start the new containers on new, empty volumes: the data is copied first. Its
-# containers are stopped for the copy; the start below replaces them.
-EARLIER_STOPPED=0
-if [ "$DOCKER_DOWN" != "1" ] && [ "$PULL" = "1" ] && old_volumes_present; then
-  migrate_old_volumes "${REGISTRY_PREFIX}mgx-agent:$(value_of "$TAGS_FILE" AGENT_TAG)" || exit 1
-  EARLIER_STOPPED="$VOLUMES_COPIED"
-fi
-if [ "$DOCKER_DOWN" != "1" ] && [ "$PULL" = "0" ] && old_volumes_waiting; then
-  echo "" >&2
-  echo "⚠️  This folder holds the data of an earlier release in volumes named mtx-*. Do not start the agent yet:" >&2
-  echo "   run the installer again without --no-pull first. It copies that data into the new volumes; started now," >&2
-  echo "   the agent would begin on empty ones." >&2
-fi
-
 # --- next steps ------------------------------------------------------------
 if [ "$DOCKER_DOWN" = "1" ]; then
   # Not the green "Done", and not exit 0: nothing was pulled and nothing runs (onboarding trials ERR-05).
@@ -1657,9 +1490,6 @@ else
 EOF
 fi
 [ -n "$CA_NOTE" ] && echo "   ⚠️  $CA_NOTE"
-if [ "$EARLIER_STOPPED" = "1" ]; then
-  echo "   The containers of the earlier release are stopped and their data is copied: this start replaces them."
-fi
 [ -n "$PROXY_NOTE" ] && echo "   The agent reaches Migratrix through the proxy $PROXY_NOTE."
 if [ "$REPLACE" = "1" ]; then
   echo "   This start takes over from the agent that is connected with the same key; that one then stops serving."

@@ -3,9 +3,9 @@
 # The installer writes them from the released set (versions.env); there is no default and no "latest", so a machine
 # never moves to another version on its own (onboarding trials D-08).
 #
-# The SQL analyser (mgx-sql-analyser) always runs. The parsers of the engines it does not read itself (Oracle,
+# The SQL analyser (mtx-sql-analyser) always runs. The parsers of the engines it does not read itself (Oracle,
 # PostgreSQL, BigQuery, TiDB, CockroachDB, ...) are signed engine packages, not images: the agent downloads one when an
-# engine is picked in the connection form and writes it to the volume mgx-engine-packages, which the analyser reads
+# engine is picked in the connection form and writes it to the volume mtx-engine-packages, which the analyser reads
 # (ENGINE-DELIVERY-DESIGN 3.3). An engine with no package installed is "not-installed" in the analyser's GET /readers.
 # ClickHouse has no package yet (decision O6): it answers not-installed until its package exists.
 # The SQL found in application code is read by the same analyser, with the reader of the change's engine (code SQL
@@ -15,7 +15,7 @@ services:
   traefik:
     # A fixed minor line, not the floating "v3" (SEC-07). 3.6 is the first line that talks to Docker Engine 29.
     image: traefik:${TRAEFIK_TAG:-v3.6}
-    container_name: mgx-traefik
+    container_name: mtx-traefik
     restart: unless-stopped
     command:
       - "--providers.docker=true"
@@ -38,12 +38,12 @@ services:
       - risk-assessment
 
   agent:
-    image: ${REGISTRY:-}mgx-agent:${AGENT_TAG:?AGENT_TAG is not set in .env - run the installer, it writes the released image versions}
+    image: ${REGISTRY:-}mtx-agent:${AGENT_TAG:?AGENT_TAG is not set in .env - run the installer, it writes the released image versions}
     # One agent, always: the fixed name is what keeps an upgrade from running two side by side. An upgrade
     # (migratrix-install --upgrade, or the Upgrade button through the runner of --upgrade-schedule on) lets this
     # agent finish its work first (drain), then recreates it on the new tag; .env keeps the tags that ran before as
     # <KEY>_PREVIOUS until the new agent answers "active", for the rollback (PD-9a design 4.1-4.3).
-    container_name: mgx-agent
+    container_name: mtx-agent
     restart: unless-stopped
     # Replica workers finish the batch in hand, save the checkpoint and release their lease on a stop
     # (the host gives them 60 s); Docker's default of 10 s would kill the agent before that (LS2-08).
@@ -65,7 +65,7 @@ services:
       # Platform it is reached at (https://<AGENT_HOST>[:port]).
       AGENT_HTTPS_PORT: "${HTTPS_PORT:-443}"
       # The SQL analyser beside the agent: every reading of SQL text (DESIGN 3.3).
-      SqlAnalyser__BaseUrl: "http://mgx-sql-analyser:5123"
+      SqlAnalyser__BaseUrl: "http://mtx-sql-analyser:5123"
       # The Data MCP for AI assistants, at https://<AGENT_HOST>/mcp. TLS ends at Traefik, so the public name tokens
       # are minted for is given here. MIGRATRIX_DATA_MCP=off turns the endpoint off.
       MIGRATRIX_DATA_MCP: "${MIGRATRIX_DATA_MCP:-on}"
@@ -86,10 +86,10 @@ services:
       # connected with the same key. The agent remembers the value it used and ignores it afterwards.
       MIGRATRIX_AGENT_REPLACE: "${MIGRATRIX_AGENT_REPLACE:-}"
     volumes:
-      - mgx-data:/data/migratrix
+      - mtx-data:/data/migratrix
       # The analyser's engine packages, written here by the agent when an engine is prepared and read by the analyser
       # (ENGINE-DELIVERY-DESIGN 3.3).
-      - mgx-engine-packages:/data/migratrix/analyser-packages
+      - mtx-engine-packages:/data/migratrix/analyser-packages
       - ./certs:/certs
       - ./traefik/dynamic:/etc/traefik/dynamic
       # Vendor ADO.NET drivers Migratrix does not ship (IBM Db2, SAP HANA, Teradata): drivers/<engine>/ here, read-only.
@@ -101,7 +101,7 @@ services:
         condition: service_started
       # The agent starts once the analyser answers GET /readers: a script is never analysed against an analyser
       # that is still starting. A missing reader does not hold the agent (it is a state in /readers).
-      mgx-sql-analyser:
+      mtx-sql-analyser:
         condition: service_healthy
     labels:
       - "traefik.enable=true"
@@ -113,8 +113,8 @@ services:
       - "traefik.http.services.agent.loadbalancer.server.scheme=http"
 
   risk-assessment:
-    image: ${REGISTRY:-}mgx-risk-assessment:${RISK_TAG:?RISK_TAG is not set in .env - run the installer, it writes the released image versions}
-    container_name: mgx-risk-assessment
+    image: ${REGISTRY:-}mtx-risk-assessment:${RISK_TAG:?RISK_TAG is not set in .env - run the installer, it writes the released image versions}
+    container_name: mtx-risk-assessment
     restart: unless-stopped
     environment:
       ASPNETCORE_URLS: "http://0.0.0.0:4003"
@@ -122,7 +122,7 @@ services:
       ApiSettings__BaseUrl: "${MIGRATRIX_ORCHESTRATOR_URL:-https://api.migratrix.com}"
       JavaGrpc__Endpoint:   "http://java-analyzer:50051"
       PythonGrpc__Endpoint: "http://python-analyzer:50052"
-      SqlAnalyser__BaseUrl: "http://mgx-sql-analyser:5123"
+      SqlAnalyser__BaseUrl: "http://mtx-sql-analyser:5123"
       # Push webhooks reindex the changed files (https://<AGENT_HOST>/webhooks/github or /webhooks/gitlab). Without a
       # secret the endpoint answers 503. The installer generates the GitHub secret; enter the same value as the
       # webhook's Secret in GitHub (content type application/json, push events).
@@ -136,12 +136,12 @@ services:
       NO_PROXY: "${MIGRATRIX_NO_PROXY:-}"
       SSL_CERT_FILE: "${MIGRATRIX_SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}"
     volumes:
-      - mgx-data:/data/migratrix
+      - mtx-data:/data/migratrix
       - ./certs:/certs:ro
     depends_on:
       - java-analyzer
       - python-analyzer
-      - mgx-sql-analyser
+      - mtx-sql-analyser
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.risk.entrypoints=websecure"
@@ -152,38 +152,38 @@ services:
       - "traefik.http.services.risk.loadbalancer.server.scheme=http"
 
   java-analyzer:
-    image: ${REGISTRY:-}mgx-java-analyzer:${JAVA_ANALYZER_TAG:?JAVA_ANALYZER_TAG is not set in .env - run the installer, it writes the released image versions}
-    container_name: mgx-java-analyzer
+    image: ${REGISTRY:-}mtx-java-analyzer:${JAVA_ANALYZER_TAG:?JAVA_ANALYZER_TAG is not set in .env - run the installer, it writes the released image versions}
+    container_name: mtx-java-analyzer
     restart: unless-stopped
     environment:
       # The SQL analyser reads the SQL inside strings (JDBC, MyBatis, Hibernate, Spring Data, JPQL). Without it every
       # such statement is reported as not read, per file, and no reference is made from it.
-      MGX_SQL_ANALYSER_URL: "http://mgx-sql-analyser:5123"
+      MTX_SQL_ANALYSER_URL: "http://mtx-sql-analyser:5123"
     depends_on:
-      - mgx-sql-analyser
+      - mtx-sql-analyser
 
   python-analyzer:
-    image: ${REGISTRY:-}mgx-python-analyzer:${PYTHON_ANALYZER_TAG:?PYTHON_ANALYZER_TAG is not set in .env - run the installer, it writes the released image versions}
-    container_name: mgx-python-analyzer
+    image: ${REGISTRY:-}mtx-python-analyzer:${PYTHON_ANALYZER_TAG:?PYTHON_ANALYZER_TAG is not set in .env - run the installer, it writes the released image versions}
+    container_name: mtx-python-analyzer
     restart: unless-stopped
     environment:
       # The SQL analyser reads the SQL in Python code (no SQL parser in this image).
-      MGX_SQL_ANALYSER_URL: "http://mgx-sql-analyser:5123"
+      MTX_SQL_ANALYSER_URL: "http://mtx-sql-analyser:5123"
     depends_on:
-      - mgx-sql-analyser
+      - mtx-sql-analyser
 
   # ---- the SQL analyser (DESIGN 3.1) ---------------------------------------------------------------------------------
   # The analyser runs each engine package's parser as its own child process.
 
-  mgx-sql-analyser:
-    image: ${REGISTRY:-}mgx-sql-analyser:${SQL_ANALYSER_TAG:?SQL_ANALYSER_TAG is not set in .env - run the installer, it writes the released image versions}
-    container_name: mgx-sql-analyser
+  mtx-sql-analyser:
+    image: ${REGISTRY:-}mtx-sql-analyser:${SQL_ANALYSER_TAG:?SQL_ANALYSER_TAG is not set in .env - run the installer, it writes the released image versions}
+    container_name: mtx-sql-analyser
     restart: unless-stopped
     # Request bodies up to 32 MB and a cache of 64 M characters (appsettings.json of the analyser).
     mem_limit: 2g
     volumes:
       # Engine packages, written by the agent; read-only here (Packages:Directory, ENGINE-DELIVERY-DESIGN 3.3).
-      - mgx-engine-packages:/app/analyser/packages:ro
+      - mtx-engine-packages:/app/analyser/packages:ro
     healthcheck:
       # GET /readers answers 200 while the service runs (a reader that is down is a state in it).
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/5123 && printf 'GET /readers HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -1 <&3 | grep -q ' 200 '"]
@@ -193,5 +193,5 @@ services:
       retries: 3
 
 volumes:
-  mgx-data:
-  mgx-engine-packages:
+  mtx-data:
+  mtx-engine-packages:
