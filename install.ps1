@@ -4,8 +4,8 @@
   Migratrix bootstrap (Windows) — PUBLIC one-liner entrypoint.
 
 .DESCRIPTION
-  Downloads the compose file, the .env template, the released image versions and
-  the real installer into a working directory, then hands off to the installer. The installer pulls the
+  Downloads the compose file (the defaults of its image tags are the released image versions), the .env
+  template and the real installer into a working directory, then hands off to the installer. The installer pulls the
   container images (ghcr.io) with a registry login it fetches from Migratrix with the
   agent API key, while the organisation's licence is active; nothing is stored on the
   machine. -GithubToken remains an override.
@@ -159,7 +159,7 @@ if ($fetchProxy -match '^https?://') {
 # are moved into the working directory: a failed download or a wrong checksum leaves the working directory (and
 # an existing installation's compose file) exactly as it was, so "Nothing was installed" is true (N-R2A-6).
 $Stage = Join-Path $env:TEMP ("migratrix-bootstrap-" + [guid]::NewGuid().ToString('N'))
-$staged = @('docker-compose.yml', '.env.example', 'versions.env', 'scripts\migratrix-install.ps1')
+$staged = @('docker-compose.yml', '.env.example', 'scripts\migratrix-install.ps1')
 try {
     New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'scripts') | Out-Null
 
@@ -173,7 +173,6 @@ try {
     }
     Fetch 'docker-compose.yml'    'docker-compose.yml'
     Fetch '.env.example'          '.env.example'
-    Fetch 'versions.env'          'versions.env'
     Fetch 'migratrix-install.ps1' 'scripts\migratrix-install.ps1'
 
     # --- integrity: every fetched file must match the published checksum ----------
@@ -190,13 +189,17 @@ try {
     }
     function Verify($name, $path) {
         $got = (Get-FileHash -Algorithm SHA256 -Path (Join-Path $Stage $path)).Hash.ToLowerInvariant()
-        if (-not $sums.ContainsKey($name) -or $sums[$name] -ne $got) {
+        # Two different faults: a file the published list does not name is a release published without it (contact
+        # Migratrix support, trying again will not help); a file that differs is a damaged or changed download.
+        if (-not $sums.ContainsKey($name)) {
+            throw "$name has no line in the published checksum list ($Base/SHA256SUMS): the release is incomplete, trying again will not help. Contact Migratrix support. Nothing was installed."
+        }
+        if ($sums[$name] -ne $got) {
             throw "$name does not match its published checksum (download damaged or changed). Nothing was installed."
         }
     }
     Verify 'docker-compose.yml'    'docker-compose.yml'
     Verify '.env.example'          '.env.example'
-    Verify 'versions.env'          'versions.env'
     Verify 'migratrix-install.ps1' 'scripts\migratrix-install.ps1'
     Write-Host "  checksums ok"
 

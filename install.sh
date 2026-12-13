@@ -2,9 +2,9 @@
 #
 # Migratrix bootstrap (macOS / Linux).
 #
-# This is the PUBLIC one-liner entrypoint. It downloads the compose file, the
-# .env template, the released image versions and the real installer into a working
-# directory, then hands off to the installer. The installer pulls the container images (ghcr.io) with a registry
+# This is the PUBLIC one-liner entrypoint. It downloads the compose file (the defaults of its image tags are the
+# released image versions), the .env template and the real installer into a working directory, then hands off to
+# the installer. The installer pulls the container images (ghcr.io) with a registry
 # login it fetches from Migratrix with the agent API key, while the organisation's licence is active; nothing is
 # stored on the machine. --github-token remains an override.
 #
@@ -102,7 +102,6 @@ fail_download() {
 
 fetch docker-compose.yml   docker-compose.yml           || fail_download docker-compose.yml
 fetch .env.example         .env.example                 || fail_download .env.example
-fetch versions.env         versions.env                 || fail_download versions.env
 fetch migratrix-install.sh scripts/migratrix-install.sh || fail_download migratrix-install.sh
 for f in $TIMER_FILES; do fetch "upgrade-timer/$f" "upgrade-timer/$f" || fail_download "upgrade-timer/$f"; done
 
@@ -124,14 +123,19 @@ verify() { # verify <published name> <path under the temporary folder>
   if [ -z "$got" ]; then
     echo "error: neither sha256sum nor shasum is installed; the downloaded files cannot be checked. Nothing was installed." >&2; exit 1
   fi
-  if [ -z "$want" ] || [ "$want" != "$got" ]; then
+  # Two different faults: a file the published list does not name is a release published without it (contact
+  # Migratrix support, trying again will not help); a file that differs is a damaged or changed download.
+  if [ -z "$want" ]; then
+    echo "error: $1 has no line in the published checksum list ($BASE/SHA256SUMS): the release is incomplete, trying again will not help. Contact Migratrix support. Nothing was installed." >&2
+    exit 1
+  fi
+  if [ "$want" != "$got" ]; then
     echo "error: $1 does not match its published checksum (download damaged or changed). Nothing was installed." >&2
     exit 1
   fi
 }
 verify docker-compose.yml   docker-compose.yml
 verify .env.example         .env.example
-verify versions.env         versions.env
 verify migratrix-install.sh scripts/migratrix-install.sh
 for f in $TIMER_FILES; do verify "upgrade-timer/$f" "upgrade-timer/$f"; done
 echo "  checksums ok"
@@ -144,7 +148,7 @@ if [ "$UPGRADING" = "1" ] && [ -f "$WORKDIR/docker-compose.yml" ] && [ ! -f "$WO
    && ! cmp -s "$WORKDIR/docker-compose.yml" "$STAGE/docker-compose.yml"; then
   cp "$WORKDIR/docker-compose.yml" "$WORKDIR/docker-compose.previous.yml"
 fi
-for f in docker-compose.yml .env.example versions.env scripts/migratrix-install.sh; do
+for f in docker-compose.yml .env.example scripts/migratrix-install.sh; do
   mv -f "$STAGE/$f" "$WORKDIR/$f"
 done
 for f in $TIMER_FILES; do mv -f "$STAGE/upgrade-timer/$f" "$WORKDIR/upgrade-timer/$f"; done
