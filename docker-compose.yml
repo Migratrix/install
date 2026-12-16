@@ -41,7 +41,7 @@ services:
       - risk-assessment
 
   agent:
-    image: ${REGISTRY:-}mgx-agent:${AGENT_TAG:-1.0.6}
+    image: ${REGISTRY:-}mgx-agent:${AGENT_TAG:-1.0.8}
     # One agent, always: the fixed name is what keeps an upgrade from running two side by side. An upgrade
     # (migratrix-install --upgrade, or the Upgrade button through the runner of --upgrade-schedule on) lets this
     # agent finish its work first (drain), then recreates it on the new tag; .env keeps the tags that ran before as
@@ -116,7 +116,7 @@ services:
       - "traefik.http.services.agent.loadbalancer.server.scheme=http"
 
   risk-assessment:
-    image: ${REGISTRY:-}mgx-risk-assessment:${RISK_TAG:-1.0.4}
+    image: ${REGISTRY:-}mgx-risk-assessment:${RISK_TAG:-1.0.6}
     container_name: mgx-risk-assessment
     restart: unless-stopped
     environment:
@@ -179,7 +179,7 @@ services:
   # The analyser runs each engine package's parser as its own child process.
 
   mgx-sql-analyser:
-    image: ${REGISTRY:-}mgx-sql-analyser:${SQL_ANALYSER_TAG:-1.0.4}
+    image: ${REGISTRY:-}mgx-sql-analyser:${SQL_ANALYSER_TAG:-1.0.5}
     container_name: mgx-sql-analyser
     restart: unless-stopped
     # Request bodies up to 32 MB and a cache of 64 M characters (appsettings.json of the analyser).
