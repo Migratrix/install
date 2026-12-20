@@ -590,6 +590,10 @@ function Update-ReleaseFiles([string]$RepoRoot, [string]$Base, [string]$Proxy) {
         try {
             Invoke-WebRequest -UseBasicParsing "$Base/SHA256SUMS" -OutFile (Join-Path $stage 'SHA256SUMS') @webArgs
         } catch { throw "Could not download $Base/SHA256SUMS; nothing was changed." }
+        # 0 bytes with 200 is the release site while GitHub Pages publishes (2026-12-13): said as such, not as a mismatch.
+        if ((Get-Item (Join-Path $stage 'SHA256SUMS')).Length -eq 0) {
+            throw "$Base/SHA256SUMS came back empty: the release site returned an empty file, try again in a few minutes; nothing was changed."
+        }
         $sums = @{}
         Get-Content (Join-Path $stage 'SHA256SUMS') | ForEach-Object {
             $parts = $_ -split '\s+', 2
@@ -599,6 +603,9 @@ function Update-ReleaseFiles([string]$RepoRoot, [string]$Base, [string]$Proxy) {
             $dest = Join-Path $stage $name
             try { Invoke-WebRequest -UseBasicParsing "$Base/$name" -OutFile $dest @webArgs }
             catch { throw "Could not download $Base/$name; nothing was changed." }
+            if ((Get-Item $dest).Length -eq 0) {
+                throw "$Base/$name came back empty: the release site returned an empty file, try again in a few minutes; nothing was changed."
+            }
             $got = (Get-FileHash -Algorithm SHA256 -Path $dest).Hash.ToLowerInvariant()
             if (-not $sums.ContainsKey($name)) {
                 throw "$name has no line in the published checksum list ($Base/SHA256SUMS): the release is incomplete; nothing was changed."
@@ -743,7 +750,7 @@ function Invoke-Rollback([string]$RepoRoot, [string]$EnvFile, [string]$Target, [
         foreach ($key in $script:ImageRepos.Keys) { Remove-FileValue $EnvFile "${key}_PREVIOUS" }
         Remove-Item -Force -ErrorAction SilentlyContinue $previousCompose
         $script:FailExit = 5
-        throw "The upgrade to $Target failed and was rolled back: $Why. The previous version $previousAgent runs again and takes up the waiting work. The scheduled runner does not try $Target again; press Upgrade in Settings > Agents or run -Upgrade to try it once more. 'docker compose logs agent' in $RepoRoot shows why the new agent did not start."
+        throw "The upgrade to $Target failed and was rolled back: $Why. The previous version $previousAgent runs again and takes up the waiting work. The scheduled runner does not try $Target again; to try it once more, press Upgrade in Settings > Agents or run '$(Join-Path $RepoRoot 'scripts\migratrix-install.ps1') -Upgrade' (it fetches the published release again first). 'docker compose logs agent' in $RepoRoot shows why the new agent did not start."
     }
     Write-Host "The containers of this installation now:"
     Push-Location $RepoRoot
@@ -797,6 +804,52 @@ function Install-Migratrix {
             return
         }
         $script:InstallExit = 1
+    }
+
+    # --- -Upgrade run by hand: the published release first -----------------------------------------------------------
+    # The released set is the defaults of docker-compose.yml, so an upgrade must look at the PUBLISHED compose file, not
+    # the one in this folder: run as "scripts\migratrix-install.ps1 -Upgrade" from the install it used to compare the
+    # install with itself, say "Already on the released versions" and stay on the old version (installer tests,
+    # 2026-12-14), also after a rollback, which puts the previous compose file back. So, as the Scheduled Task's run
+    # does: the released files are fetched (each checked against SHA256SUMS, an empty one refused, see
+    # Update-ReleaseFiles) and the fresh installer runs on, with the same options. The bootstrap (install.ps1) has
+    # fetched them already and says so with MIGRATRIX_UPGRADE_REFRESHED=1. An upgrade never runs elevated, so the
+    # fresh installer runs as this user, in this window. Taken before anything is fetched: the lock.
+    if ($Upgrade -and -not $Unattended -and $env:MIGRATRIX_UPGRADE_REFRESHED -ne '1') {
+        if ($Mode -or $HostName -or $ApiKey -or $OrchestratorUrl) {
+            throw "-Upgrade keeps the settings of the install; leave out -Mode, -HostName, -ApiKey and -OrchestratorUrl"
+        }
+        if (-not (Get-FileValue $EnvFile 'MIGRATRIX_API_KEY') -or (Get-FileValue $EnvFile 'MIGRATRIX_MODE') -notin @('localhost', 'managed', 'custom', 'ip')) {
+            throw "There is no installed agent in $RepoRoot to upgrade (no .env with a key and a mode). Run the installer without -Upgrade to install one."
+        }
+        if (-not (Enter-UpgradeLock $RepoRoot)) {
+            throw "Another upgrade of this install is running (the Scheduled Task, or another window): wait for it, or follow it in $(Join-Path $RepoRoot 'logs\upgrade.log')."
+        }
+        $base = if ($env:MIGRATRIX_BASE_URL) { $env:MIGRATRIX_BASE_URL } else { Get-FileValue $EnvFile 'MIGRATRIX_RELEASE_URL' }
+        if (-not $base) { $base = 'https://get.migratrix.com' }
+        $base = $base.TrimEnd('/')
+        Write-Host "Fetching the published release from $base..."
+        try {
+            Update-ReleaseFiles $RepoRoot $base (Get-FileValue $EnvFile 'MIGRATRIX_HTTPS_PROXY')
+        } catch {
+            throw "$($_.Exception.Message) Nothing was upgraded: the install runs on as it was. Run the same command again later."
+        }
+        Write-Host "  release files checked against $base/SHA256SUMS"
+        $fresh = Join-Path $RepoRoot 'scripts\migratrix-install.ps1'
+        # The options as given; an unquoted list (a,b) arrives as an array and is one comma separated value.
+        $forward = @($script:InstallerTokens | ForEach-Object { if ($_ -is [array]) { $_ -join ',' } else { [string]$_ } })
+        $hadRefreshed = $env:MIGRATRIX_UPGRADE_REFRESHED
+        $hadLockPid = $env:MIGRATRIX_UPGRADE_LOCK_PID
+        try {
+            $env:MIGRATRIX_UPGRADE_REFRESHED = '1'
+            $env:MIGRATRIX_UPGRADE_LOCK_PID = "$PID"
+            & powershell -NoProfile -ExecutionPolicy Bypass -File $fresh @forward
+            $script:InstallExit = $LASTEXITCODE
+        } finally {
+            $env:MIGRATRIX_UPGRADE_REFRESHED = $hadRefreshed
+            $env:MIGRATRIX_UPGRADE_LOCK_PID = $hadLockPid
+        }
+        return
     }
 
     # --- the released image versions -------------------------------------------
@@ -1418,7 +1471,8 @@ tls:
                 $script:InstallExit = 0
                 return
             }
-            Write-Host "Already on the released versions; nothing to upgrade." -ForegroundColor Green
+            # Said only after a look at the published release: fetched above, by the bootstrap or by the Scheduled Task.
+            Write-Host "Already on the released versions (agent $upgradeTarget); nothing to upgrade." -ForegroundColor Green
             $script:InstallExit = 0
             return
         }

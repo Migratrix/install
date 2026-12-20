@@ -27,8 +27,17 @@
 #   MIGRATRIX_BASE_URL  where to fetch the public files (default: https://get.migratrix.com)
 #   MIGRATRIX_DIR       working dir to install into     (default: $HOME/migratrix)
 #
+# A download cut short must do nothing: the whole bootstrap is one function, main(), called on the very last line.
+# bash reads a function's body to its closing brace before it runs any of it, so a script cut inside main() is a
+# syntax error ("unexpected end of file") and runs nothing; one cut after the closing brace defines main() and
+# never calls it. The body is not indented, so the lines the tests read (TIMER_FILES=, verify ...) stay as they are.
+# What no script can do for itself: a download that is ENTIRELY empty (on 2026-12-13 get.migratrix.com answered
+# 200 with 0 bytes for a while after a release) is an empty script; "curl | bash" runs it, prints nothing and
+# exits 0. That case is caught on the release side: the release screen says "Released" only once the site serves
+# every file of the release, non-empty and matching its SHA256SUMS (ReleaseService.CheckSiteServesAsync).
 set -euo pipefail
 
+main() {
 BASE="${MIGRATRIX_BASE_URL:-https://get.migratrix.com}"
 WORKDIR="${MIGRATRIX_DIR:-$HOME/migratrix}"
 
@@ -94,7 +103,18 @@ mkdir -p "$STAGE/scripts" "$STAGE/upgrade-timer"
 # The templates of the upgrade runner (migratrix-install.sh --upgrade-schedule on): systemd, launchd, cron.
 TIMER_FILES="migratrix-upgrade.service migratrix-upgrade.timer com.migratrix.upgrade.plist migratrix-upgrade.cron"
 
-fetch() { curl -fsSL "$BASE/$1" -o "$STAGE/$2" && echo "  fetched $1"; }
+# A file the site answers with 0 bytes is refused here, by name, before any checksum: right after a release
+# GitHub Pages has answered 200 with an empty body for minutes. That is the site, not the download, so the
+# message says to try again later (not "damaged", not "contact support").
+fail_empty() {
+  echo "error: $BASE/$1 came back empty: the release site returned an empty file (it may still be publishing a release). Try again in a few minutes. Nothing was installed." >&2
+  exit 1
+}
+fetch() {
+  curl -fsSL "$BASE/$1" -o "$STAGE/$2" || return 1
+  [ -s "$STAGE/$2" ] || fail_empty "$1"
+  echo "  fetched $1"
+}
 fail_download() {
   echo "error: could not download $BASE/$1. Nothing was installed." >&2
   exit 1
@@ -116,6 +136,7 @@ if ! curl -fsSL "$BASE/SHA256SUMS" -o "$SUMS"; then
   echo "error: could not download $BASE/SHA256SUMS; the downloaded files cannot be checked. Nothing was installed." >&2
   exit 1
 fi
+[ -s "$SUMS" ] || fail_empty SHA256SUMS
 verify() { # verify <published name> <path under the temporary folder>
   local want got
   want="$(awk -v n="$1" '$2 == n || $2 == "*" n { print $1 }' "$SUMS" | head -n1)"
@@ -158,4 +179,9 @@ rm -rf "$STAGE"
 cd "$WORKDIR"
 
 echo "Running installer…"
-exec ./scripts/migratrix-install.sh ${ARGS[@]+"${ARGS[@]}"}
+# The files were just fetched and checked: the installer's --upgrade does not fetch them a second time.
+MIGRATRIX_UPGRADE_REFRESHED=1 exec ./scripts/migratrix-install.sh ${ARGS[@]+"${ARGS[@]}"}
+}
+
+# Keep this the last line: see main() above.
+main "$@"

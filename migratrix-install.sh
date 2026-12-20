@@ -456,10 +456,19 @@ fetch_release_files() {
     echo "error: could not download $RELEASE_BASE/SHA256SUMS; nothing was changed." >&2
     rm -rf "$stage"; return 1
   fi
+  # 0 bytes with 200 is the release site while GitHub Pages publishes (2026-12-13): said as such, not as a mismatch.
+  if [ ! -s "$stage/SHA256SUMS" ]; then
+    echo "error: $RELEASE_BASE/SHA256SUMS came back empty: the release site returned an empty file, try again in a few minutes; nothing was changed." >&2
+    rm -rf "$stage"; return 1
+  fi
   for name in "$@"; do
     mkdir -p "$stage/$(dirname "$name")"
     if ! curl -fsSL "$RELEASE_BASE/$name" -o "$stage/$name"; then
       echo "error: could not download $RELEASE_BASE/$name; nothing was changed." >&2
+      rm -rf "$stage"; return 1
+    fi
+    if [ ! -s "$stage/$name" ]; then
+      echo "error: $RELEASE_BASE/$name came back empty: the release site returned an empty file, try again in a few minutes; nothing was changed." >&2
       rm -rf "$stage"; return 1
     fi
     want="$(awk -v n="$name" '$2 == n || $2 == "*" n { print $1 }' "$stage/SHA256SUMS" | head -n1)"
@@ -609,6 +618,39 @@ if [ "$UNATTENDED" = "1" ]; then
     fetch_release_files $RELEASE_FILES || exit 1
     MIGRATRIX_UPGRADE_REFRESHED=1 exec /bin/bash "$INSTALLER_PATH" ${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}
   fi
+fi
+
+# --- --upgrade run by hand: the published release first ------------------------------------------------------------
+# The released set is the defaults of docker-compose.yml, so an upgrade must look at the PUBLISHED compose file, not
+# the one in this folder: run as "scripts/migratrix-install.sh --upgrade" from the install it used to compare the
+# install with itself, say "Already on the released versions" and stay on the old version (installer tests,
+# 2026-12-14), also after a rollback, which puts the previous compose file back. So, as the unattended run does: the
+# released files are fetched (each checked against SHA256SUMS, an empty one refused, see fetch_release_files) and the
+# fresh installer runs on. The bootstrap (install.sh) has fetched them already and says so with
+# MIGRATRIX_UPGRADE_REFRESHED=1. Taken before anything is fetched: the lock (the runner may be fetching too).
+if [ "$UPGRADE" = "1" ] && [ "$UNATTENDED" != "1" ] && [ "${MIGRATRIX_UPGRADE_REFRESHED:-}" != "1" ]; then
+  if [ -n "$MODE$HOST$API_KEY$ORCHESTRATOR_URL" ]; then
+    echo "error: --upgrade keeps the settings of the install; leave out --mode, --host, --api-key and --orchestrator-url" >&2
+    exit 1
+  fi
+  if [ -z "$(value_of "$ENV_FILE" MIGRATRIX_API_KEY)" ] || [ -z "$(value_of "$ENV_FILE" MIGRATRIX_MODE)" ]; then
+    echo "error: there is no installed agent in $REPO_ROOT to upgrade (no .env with a key and a mode)." >&2
+    echo "       Run the installer without --upgrade to install one." >&2
+    exit 1
+  fi
+  if ! take_upgrade_lock; then
+    echo "error: another upgrade of this install is running (process $(cat "$UPGRADE_LOCK/pid" 2>/dev/null || echo '?')):" >&2
+    echo "       wait for it, or follow it in $UPGRADE_LOG when it is the scheduled runner." >&2
+    exit 1
+  fi
+  echo "Fetching the published release from $RELEASE_BASE..."
+  # shellcheck disable=SC2086
+  if ! fetch_release_files $RELEASE_FILES; then
+    echo "       Nothing was upgraded: the install runs on as it was. Run the same command again later." >&2
+    exit 1
+  fi
+  echo "  release files checked against $RELEASE_BASE/SHA256SUMS"
+  MIGRATRIX_UPGRADE_REFRESHED=1 exec /bin/bash "$INSTALLER_PATH" ${ORIGINAL_ARGS[@]+"${ORIGINAL_ARGS[@]}"}
 fi
 
 # --- the released image versions --------------------------------------------
@@ -1447,7 +1489,9 @@ roll_back() { # roll_back <why the new version failed>
     echo "" >&2
     echo "❌ The upgrade to $UPGRADE_TARGET failed and was rolled back: $why" >&2
     echo "   The previous version $previous_agent runs again and takes up the waiting work. The scheduled runner does not" >&2
-    echo "   try $UPGRADE_TARGET again; press Upgrade in Settings > Agents or run --upgrade to try it once more." >&2
+    echo "   try $UPGRADE_TARGET again; to try it once more, press Upgrade in Settings > Agents or run" >&2
+    echo "     \"$INSTALLER_PATH\" --upgrade" >&2
+    echo "   (it fetches the published release again first)." >&2
     echo "   docker compose logs agent   in $REPO_ROOT shows why the new agent did not start." >&2
     exit 5
   fi
@@ -1486,7 +1530,8 @@ if [ "$UPGRADE" = "1" ]; then
       exit 0
     fi
     echo ""
-    echo "✅ Already on the released versions; nothing to upgrade."
+    # Said only after a look at the published release: fetched above, by the bootstrap or by the unattended run.
+    echo "✅ Already on the released versions of $RELEASE_BASE (agent $UPGRADE_TARGET); nothing to upgrade."
     exit 0
   fi
 

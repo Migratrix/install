@@ -37,8 +37,17 @@
 #   -CaFile <pem|none>                    the CA of a proxy that inspects TLS
 #   -HttpsPort <port>  -AgentPort <port>
 #   -Replace                              take over, once, from another installation connected with the same key
-$bootstrapTokens = $args
-
+#
+# A download cut short must do nothing: the whole bootstrap is one function, called on the very last line.
+# [scriptblock]::Create parses the whole text first, so a script cut inside the function is a parse error and runs
+# nothing; one cut after its closing brace defines it and never calls it. The body is not indented, so the diff
+# that introduced this stays readable.
+# What no script can do for itself: a download that is ENTIRELY empty (on 2026-12-13 get.migratrix.com answered
+# 200 with 0 bytes for a while after a release) is an empty script block, which runs and prints nothing. That case
+# is caught on the release side: the release screen says "Released" only once the site serves every file of the
+# release, non-empty and matching its SHA256SUMS (ReleaseService.CheckSiteServesAsync).
+function Invoke-MigratrixBootstrap([object[]]$bootstrapTokens) {
+# Inside the function: the person's own session keeps its error preference.
 $ErrorActionPreference = 'Stop'
 
 # Everything the bootstrap itself refuses ends the same way as the installer's refusals: one line "ERROR: ..." and
@@ -163,12 +172,20 @@ $staged = @('docker-compose.yml', '.env.example', 'scripts\migratrix-install.ps1
 try {
     New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'scripts') | Out-Null
 
+    # A file the site answers with 0 bytes is refused by name, before any checksum: right after a release GitHub
+    # Pages has answered 200 with an empty body for minutes. That is the site, so: try again later.
+    function Assert-NotEmpty($name, $path) {
+        if ((Get-Item $path).Length -eq 0) {
+            throw "$Base/$name came back empty: the release site returned an empty file (it may still be publishing a release). Try again in a few minutes. Nothing was installed."
+        }
+    }
     function Fetch($name, $dest) {
         try {
             Invoke-WebRequest -UseBasicParsing "$Base/$name" -OutFile (Join-Path $Stage $dest) @webArgs
         } catch {
             throw "Could not download $Base/$name ($($_.Exception.Message)). Nothing was installed."
         }
+        Assert-NotEmpty $name (Join-Path $Stage $dest)
         Write-Host "  fetched $name"
     }
     Fetch 'docker-compose.yml'    'docker-compose.yml'
@@ -182,6 +199,7 @@ try {
     } catch {
         throw "Could not download $Base/SHA256SUMS; the downloaded files cannot be checked. Nothing was installed."
     }
+    Assert-NotEmpty 'SHA256SUMS' $sumsFile
     $sums = @{}
     Get-Content $sumsFile | ForEach-Object {
         $parts = $_ -split '\s+', 2
@@ -251,7 +269,10 @@ $hadKey = $env:MIGRATRIX_API_KEY
 $hadToken = $env:MIGRATRIX_GITHUB_TOKEN
 $hadHttpsProxy = $env:HTTPS_PROXY
 $hadHttpProxy = $env:HTTP_PROXY
+$hadRefreshed = $env:MIGRATRIX_UPGRADE_REFRESHED
 try {
+    # The files were just fetched and checked: the installer's -Upgrade does not fetch them a second time.
+    $env:MIGRATRIX_UPGRADE_REFRESHED = '1'
     if ($ApiKey)      { $env:MIGRATRIX_API_KEY = $ApiKey }
     if ($GithubToken) { $env:MIGRATRIX_GITHUB_TOKEN = $GithubToken }
     # A proxy URL may hold a password: like the key, it goes in the environment, not on the command line.
@@ -263,6 +284,7 @@ try {
     $env:MIGRATRIX_GITHUB_TOKEN = $hadToken
     $env:HTTPS_PROXY = $hadHttpsProxy
     $env:HTTP_PROXY = $hadHttpProxy
+    $env:MIGRATRIX_UPGRADE_REFRESHED = $hadRefreshed
 }
 # Run as a file: the exit code is the installer's. Run as the documented one-liner (a script block in the user's
 # own PowerShell window), "exit" would close that window with the installer's messages in it.
@@ -276,3 +298,7 @@ switch ($code) {
     4 { Write-Host "Nothing was installed: a port the agent publishes is in use on this machine (exit code 4). See the messages above." -ForegroundColor Red }
     default { Write-Host "The Migratrix installer failed (exit code $code). See the messages above." -ForegroundColor Red }
 }
+}
+
+# Keep this the last line: see Invoke-MigratrixBootstrap above.
+Invoke-MigratrixBootstrap $args
